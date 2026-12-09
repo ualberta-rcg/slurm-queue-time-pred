@@ -52,13 +52,34 @@ def data_dir() -> str:
     )
 
 
-def pull_history(months: int = 6) -> pd.DataFrame:
-    """Pull cluster-wide sacct history, month-chunked, cache to CSV."""
+def pull_history(months: int = 6, pause_sec: float = 10.0) -> pd.DataFrame:
+    """Pull cluster-wide sacct history, month-chunked, cache to CSV.
+
+    Be light on slurmdbd:
+    - INCREMENTAL: an existing cache is extended forward only — old months
+      are never re-queried.
+    - sequential month chunks with a pause between them, -X (allocations
+      only), minimal field list.
+    Re-run soon after a previous pull and it only fetches the gap.
+    """
+    import time
+
     cache = os.path.join(data_dir(), CLUSTER, "history.csv")
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     now = datetime.now()
+    cached = None
+    if os.path.exists(cache):
+        cached = pd.read_csv(cache, dtype=str, keep_default_na=False)
+        cached["_start_dt"] = pd.to_datetime(
+            cached["Submit"], format="mixed", errors="coerce"
+        )
+        start = cached["_start_dt"].max() - timedelta(days=1)  # 1-day overlap, deduped below
+        print(f"[pull] incremental from cache: {len(cached)} records, "
+              f"fetching only since {start:%Y-%m-%d}")
+    else:
+        start = now - timedelta(days=30 * months)
+
     chunks = []
-    start = now - timedelta(days=30 * months)
     cursor = start
     while cursor < now:
         nxt = min(cursor + timedelta(days=31), now)
@@ -73,9 +94,18 @@ def pull_history(months: int = 6) -> pd.DataFrame:
         rows = [ln.split("|") for ln in out.splitlines() if ln.strip()]
         chunks.append(pd.DataFrame(rows, columns=SACCT_FIELDS.split(",")))
         cursor = nxt
-    df = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame(
+        if cursor < now and pause_sec > 0:
+            time.sleep(pause_sec)  # pacing: don't hammer slurmdbd back-to-back
+
+    if cached is not None:
+        cached = cached.drop(columns=["_start_dt"])
+        all_chunks = [cached] + chunks
+    else:
+        all_chunks = chunks
+    df = pd.concat(all_chunks, ignore_index=True) if all_chunks else pd.DataFrame(
         columns=SACCT_FIELDS.split(",")
     )
+    df = df.drop_duplicates(subset=["JobIDRaw", "State"], keep="last")
     df.to_csv(cache, index=False)
     print(f"[pull] cached {len(df)} allocation records -> {cache}")
     return df

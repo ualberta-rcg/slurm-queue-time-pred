@@ -48,11 +48,15 @@ def data_dir() -> str:
 
 def _run_squeue() -> pd.DataFrame:
     out = subprocess.run(
-        ["squeue", "-h", "--parsable2", "-t", "PD,R", "-o", _SQUEUE_FMT],
+        ["squeue", "-h", "-t", "PD,R", "-o", _SQUEUE_FMT],
         capture_output=True, text=True, check=True,
     ).stdout
     rows = [ln.split("|") for ln in out.splitlines() if ln.strip()]
     df = pd.DataFrame(rows, columns=SQUEUE_FIELDS)
+    # %T prints full state names; normalize to sacct-style short codes
+    _SHORT = {"PENDING": "PD", "RUNNING": "R", "SUSPENDED": "S",
+              "COMPLETING": "CG", "CONFIGURING": "CF"}
+    df["state"] = df["state"].map(lambda s: _SHORT.get(s, s[:2].upper()))
     df["job_id"] = pd.to_numeric(
         df["jobid"].str.split(r"[._]", regex=True).str[0], errors="coerce"
     )

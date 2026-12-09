@@ -1,0 +1,205 @@
+"""Live queue capture and per-job feature building for prediction.
+
+`capture_live` snapshots the current queue (pending + running), computes the
+same augmented features as training (ordering='priority'), and stores
+Slurm's own start-time estimate (%S) as the baseline column.
+`live_feature_row` builds the feature vector for a hypothetical job spec
+against the current queue — this is what predict uses.
+"""
+
+from __future__ import annotations
+
+import gzip
+import os
+import subprocess
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+from slurm_queue_time_pred.collect.anonymize import Anonymizer
+from slurm_queue_time_pred.collect.features import (
+    Q_COLUMNS,
+    R_COLUMNS,
+    SSHARE_COLUMNS,
+    compute_augmented_features,
+)
+from slurm_queue_time_pred.collect.parsing import (
+    parse_mem_mb,
+    parse_slurm_dt,
+    parse_timelimit_sec,
+    reason_code,
+)
+
+SQUEUE_FIELDS = ["jobid", "account", "partition", "user", "state", "submit",
+                 "est_start", "reason", "priority", "timelimit", "cpus", "mem",
+                 "nodes", "gres"]
+
+_SQUEUE_FMT = "%i|%A|%P|%u|%T|%V|%S|%R|%Q|%L|%C|%m|%D|%b"
+
+CLUSTER = os.environ.get("SLURMQP_CLUSTER", "vulcan")
+
+
+def data_dir() -> str:
+    return os.environ.get(
+        "SLURMQP_DATA_DIR", "/project/aip-rahimk/cluv_working/data/sqtp"
+    )
+
+
+def _run_squeue() -> pd.DataFrame:
+    out = subprocess.run(
+        ["squeue", "-h", "--parsable2", "-t", "PD,R", "-o", _SQUEUE_FMT],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    rows = [ln.split("|") for ln in out.splitlines() if ln.strip()]
+    df = pd.DataFrame(rows, columns=SQUEUE_FIELDS)
+    df["job_id"] = pd.to_numeric(
+        df["jobid"].str.split(r"[._]", regex=True).str[0], errors="coerce"
+    )
+    df = df[df["job_id"].notna()].copy()
+    df["submit"] = df["submit"].map(parse_slurm_dt)
+    df["eligible"] = df["submit"]  # best available proxy for live pending jobs
+    df["est_start"] = df["est_start"].map(parse_slurm_dt)
+    df["cpus"] = pd.to_numeric(df["cpus"], errors="coerce").fillna(1.0)
+    df["mem_mb"] = df["mem"].map(parse_mem_mb)
+    df["gpus"] = df["gres"].map(_gres_count)
+    df["timelimit_sec"] = df["timelimit"].map(parse_timelimit_sec)
+    df["nodes"] = pd.to_numeric(df["nodes"], errors="coerce").fillna(1.0)
+    df["priority"] = pd.to_numeric(df["priority"], errors="coerce").fillna(0.0)
+    df["reason_code"] = df["reason"].map(reason_code)
+    anon = Anonymizer()
+    df["account"] = df["account"].map(anon.account)
+    df["account_id"] = df["account"].map(lambda a: int(a.split("_")[-1], 16))
+    return df
+
+
+def _gres_count(gres: str | None) -> float:
+    """'gpu:l40s:2' or 'gpu:l40s:2(S:0)' -> 2.0"""
+    if not gres or gres in ("", "(null)", "N/A"):
+        return 0.0
+    total = 0.0
+    for part in gres.split(","):
+        bits = part.strip().rstrip(")").split("(")[0].split(":")
+        if bits and bits[0] == "gpu":
+            try:
+                total += float(bits[-1])
+            except ValueError:
+                pass
+    return total
+
+
+def capture_live() -> str:
+    """Snapshot the current queue; returns the CSV path written."""
+    df = _run_squeue()
+    T = datetime.now()
+    raw_dir = os.path.join(data_dir(), CLUSTER, "live_raw")
+    os.makedirs(raw_dir, exist_ok=True)
+    with gzip.open(os.path.join(raw_dir, f"squeue_{T:%Y%m%dT%H%M%S}.gz"), "wt") as fh:
+        fh.write(df.to_csv(index=False))
+
+    pending = df[df["state"] == "PD"].copy()
+    running = df[df["state"] == "R"].copy()
+    # squeue %S is the actual start time for running jobs
+    running["start"] = running["est_start"].fillna(pd.Timestamp(T))
+    out_path = ""
+    if len(pending):
+        feats = compute_augmented_features(pending, running, T, ordering="priority")
+        base = pd.DataFrame(index=pending.index)
+        base["job_unique_id"] = pending["job_id"].astype(np.int64)
+        base["cluster_id"] = 1
+        base["submit_time"] = pending["submit"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        codes, _ = pending["partition"].factorize()
+        base["partition_id_x"] = codes
+        base["partition_id_y"] = codes
+        base["partition"] = pending["partition"]
+        base["account_id"] = pending["account_id"]
+        base["req_cpus"] = pending["cpus"]
+        base["req_mem_total"] = pending["mem_mb"]
+        base["req_mem_per_cpu"] = pending["mem_mb"] / pending["cpus"]
+        base["alloc_nodes"] = pending["nodes"]
+        base["state"] = pending["state"]
+        base["priority_x"] = pending["priority"]
+        base["priority_y"] = pending["priority"]
+        base["eligible_time"] = base["submit_time"]
+        base["timelimit_sec"] = pending["timelimit_sec"]
+        base["poll_time"] = T.strftime("%Y-%m-%d %H:%M:%S")
+        base["poll_wait_sec"] = np.nan  # labeled later, once jobs start
+        base["slurm_estimate_wait_sec"] = (
+            (pending["est_start"] - pd.Timestamp(T)).dt.total_seconds()
+        )
+        base["reason_code"] = pending["reason_code"]
+        base["source"] = "live"
+        for col in SSHARE_COLUMNS:
+            base[col] = np.nan
+        snap = pd.concat([base, feats], axis=1)
+        out_dir = os.path.join(data_dir(), CLUSTER, "live")
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f"jobs_{CLUSTER}_live_{T:%Y%m%dT%H%M%S}.csv")
+        snap.to_csv(out_path, index=False)
+        print(f"[live] {len(snap)} pending rows -> {out_path}")
+    else:
+        print("[live] no pending jobs right now")
+    return out_path
+
+
+def live_feature_row(
+    partition: str,
+    account_plain: str,
+    cpus: float,
+    mem_mb: float,
+    gpus: float,
+    timelimit_sec: float,
+    priority: float | None = None,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """Feature vector for a hypothetical job against the current queue.
+
+    Returns (feature_row, full_snapshot) — the row includes all q_*/r_*
+    columns plus the base columns the model expects.
+    """
+    df = _run_squeue()
+    T = datetime.now()
+    pending = df[df["state"] == "PD"].copy()
+    running = df[df["state"] == "R"].copy()
+    running["start"] = running["est_start"].fillna(pd.Timestamp(T))
+
+    spec = pd.DataFrame(
+        [{
+            "job_id": 10**12,  # sorts last on ties
+            "partition": partition,
+            "account": Anonymizer().account(account_plain),
+            "cpus": float(cpus),
+            "mem_mb": float(mem_mb),
+            "gpus": float(gpus),
+            "timelimit_sec": float(timelimit_sec),
+            "priority": float(priority if priority is not None else _median_priority(pending)),
+            "eligible": T,
+            "submit": T,
+            "state": "PD",
+        }]
+    )
+    combined = pd.concat([pending, spec], ignore_index=True)
+    feats = compute_augmented_features(combined, running, T, ordering="priority")
+    row = feats.iloc[-1]
+
+    base = pd.Series(dtype=object)
+    base["partition"] = partition
+    base["req_cpus"] = float(cpus)
+    base["req_mem_total"] = float(mem_mb)
+    base["req_mem_per_cpu"] = float(mem_mb) / float(cpus)
+    base["alloc_nodes"] = 1.0
+    base["priority_x"] = spec["priority"].iloc[0]
+    base["priority_y"] = spec["priority"].iloc[0]
+    base["timelimit_sec"] = float(timelimit_sec)
+    base["poll_time"] = T.strftime("%Y-%m-%d %H:%M:%S")
+    base["submit_time"] = T.strftime("%Y-%m-%d %H:%M:%S")
+    base["eligible_time"] = T.strftime("%Y-%m-%d %H:%M:%S")
+    codes, _ = combined["partition"].factorize()
+    base["partition_id_x"] = codes[-1]
+    base["partition_id_y"] = codes[-1]
+    return pd.concat([base, row]), combined
+
+
+def _median_priority(pending: pd.DataFrame) -> float:
+    if not len(pending):
+        return 1.0
+    return float(pending["priority"].median())

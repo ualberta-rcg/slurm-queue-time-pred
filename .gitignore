@@ -138,3 +138,11 @@ data/*/*
 slurm_queue_time_pred/start_time_estimation/*/
 results/previous_days_results/*
 !results/previous_days_results/*/
+# --- Vulcan MVP additions ---
+# anonymization salt (never publish)
+*.salt
+# working data (history cache, live captures); curated snapshots may be
+# exported into data/vulcan/ explicitly once reviewed for PII
+data/vulcan/history.csv
+data/vulcan/live/
+data/vulcan/live_raw/

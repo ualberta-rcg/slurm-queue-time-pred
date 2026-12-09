@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slurm-queue-time-pred"
+version = "1.1.0"
+description = "Slurm queue wait-time prediction (MLP/LightGBM), with live collection and prediction"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE.md" }
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "torch>=2.0",
+    "lightgbm>=4.0",
+    "scikit-learn>=1.4",
+]
+
+[project.optional-dependencies]
+wandb = ["wandb"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+slurmqp-predict = "slurm_queue_time_pred.predict_mvp:main"
+
+[tool.setuptools.packages.find]
+include = ["slurm_queue_time_pred*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

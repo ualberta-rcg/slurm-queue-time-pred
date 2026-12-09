@@ -98,6 +98,10 @@ def main() -> None:
                         help="your current RawUsage (sshare); auto-fetched if omitted")
     parser.add_argument("--effectvusage", type=float, default=None,
                         help="your current EffectvUsage (sshare); auto-fetched if omitted")
+    parser.add_argument("--used-cores", type=float, default=None,
+                        help="your current running CPU usage (squeue); auto-derived if omitted")
+    parser.add_argument("--used-gpus", type=float, default=None,
+                        help="your current running GPU usage (squeue); auto-derived if omitted")
 
     args = parser.parse_args()
 
@@ -184,6 +188,10 @@ def main() -> None:
             row["uv_user_rawusage"] = args.rawusage
         if args.effectvusage is not None:
             row["uv_user_effectvusage"] = args.effectvusage
+        if args.used_cores is not None:
+            row["uv_user_used_cores"] = args.used_cores
+        if args.used_gpus is not None:
+            row["uv_user_used_gpus"] = args.used_gpus
     except Exception as exc:
         print(f"warning: user_view features unavailable: {exc}", file=sys.stderr)
 

@@ -1,10 +1,11 @@
 {
   "cluster": "vulcan",
-  "created": "2026-12-09T13:58:22",
-  "git_sha": "3e6a224",
+  "created": "2026-12-09T14:14:57",
+  "git_sha": "20624a8",
   "model": "lightgbm-quantile p10/p50/p90 + mlp baseline",
   "features": [
     "submit_time",
+    "user_id",
     "req_cpus",
     "req_mem_total",
     "req_mem_per_cpu",
@@ -74,6 +75,10 @@
     "uv_queue_running",
     "uv_account_levelfs",
     "uv_account_normusage",
+    "uv_user_used_cores",
+    "uv_user_used_gpus",
+    "uv_user_used_mem",
+    "uv_user_usage_share",
     "uv_cpus_idle_delta_1h",
     "uv_cpus_idle_delta_6h",
     "uv_gpus_idle_delta_1h",
@@ -89,7 +94,7 @@
   ],
   "target": "log10(poll_wait_sec)",
   "calibration": {
-    "log10_halfwidth": 1.2609311430736807
+    "log10_halfwidth": 1.321867690181218
   },
   "train_days": [
     "2026-03-30",

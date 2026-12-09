@@ -235,6 +235,10 @@ def snapshot(user: str | None = None, account: str | None = None) -> dict:
     out["uv_gpus_usable"] = gpus_usable()
     if user:
         out.update(user_fairshare(user, account))
+        ru = user_running_usage().get(user)
+        if ru:
+            out["uv_user_used_cores"] = ru["cores"]
+            out["uv_user_used_gpus"] = ru["gpus"]
     out.update(time_features(datetime.now()))
     return out
 

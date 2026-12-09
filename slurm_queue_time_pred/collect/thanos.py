@@ -53,10 +53,16 @@ def _get(params: dict, range_query: bool = False, timeout: float = 25.0) -> dict
     raise RuntimeError("unreachable")
 
 
+def _selector(metric: str, labels: dict) -> str:
+    if not labels:
+        return metric
+    inner = ",".join(f'{k}="{v}"' for k, v in labels.items())
+    return f"{metric}{{{inner}}}"
+
+
 def instant(metric: str, at: datetime | None = None, **labels) -> float | None:
     """Instant value of a gauge, max() across mirrored instances."""
-    sel = metric + "".join(f',{k}="{v}"' for k, v in labels.items())
-    params = {"query": f"max({sel})"}
+    params = {"query": f"max({_selector(metric, labels)})"}
     if at is not None:
         params["time"] = int(at.timestamp())
     data = _get(params)
@@ -67,9 +73,8 @@ def instant(metric: str, at: datetime | None = None, **labels) -> float | None:
 def query_range(metric: str, start: datetime, end: datetime,
                 step: str = "1h", **labels) -> pd.Series:
     """Hourly series of a gauge, max() across instances; empty if no data."""
-    sel = metric + "".join(f',{k}="{v}"' for k, v in labels.items())
     data = _get({
-        "query": f"max({sel})",
+        "query": f"max({_selector(metric, labels)})",
         "start": int(start.timestamp()),
         "end": int(end.timestamp()),
         "step": step,

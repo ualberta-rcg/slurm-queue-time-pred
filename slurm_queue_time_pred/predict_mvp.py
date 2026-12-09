@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+import sys
 
 import numpy as np
 import pandas as pd
@@ -118,6 +119,20 @@ def main() -> None:
         gpus=gpus,
         timelimit_sec=timelimit_sec,
     )
+
+    # live measured context from Thanos (same features training was
+    # enriched with) — falls back to NaN if Thanos is unreachable
+    try:
+        from slurm_queue_time_pred.collect.anonymize import Anonymizer
+        from slurm_queue_time_pred.collect.thanos import CLUSTER_METRICS, instant
+
+        for metric in CLUSTER_METRICS:
+            row[f"measured_{metric}"] = instant(metric)
+        acct_id = Anonymizer().account_id_int(args.account)
+        for metric in ("slurm_account_levelfs", "slurm_account_normusage"):
+            row[f"measured_{metric}"] = instant(metric, account=args.account)
+    except Exception as exc:
+        print(f"warning: thanos live features unavailable: {exc}", file=sys.stderr)
 
     raw = {col: (row[col] if col in row.index else np.nan) for col in features}
     for c in DATE_FEATURES:

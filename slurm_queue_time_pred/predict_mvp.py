@@ -131,7 +131,7 @@ def main() -> None:
              f"--cpus-per-task={int(cpus)}", f"--mem={int(mem_gb)}G",
              f"--time={timelimit}"]
             + ([f"--gres=gpu:l40s:{int(gpus)}"] if gpus else []),
-            capture_output=True, text=True, timeout=60.0, check=True,
+            capture_output=True, text=True, timeout=150.0, check=True,
         ).stdout
         m_est = re.search(r"start at (\S+)", test_out)
         if m_est:

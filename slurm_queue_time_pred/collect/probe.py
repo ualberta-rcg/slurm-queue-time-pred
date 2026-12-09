@@ -101,13 +101,22 @@ def _thanos_now() -> dict:
         return {}
 
 
+PROBE_COLUMNS = [
+    "kind", "jobid", "submit_ts", "ts", "actual_wait_sec",
+    "our_p10_sec", "our_p50_sec", "our_p90_sec",
+    "test_only_wait_sec", "squeue_S_wait_sec", "state_at_cancel",
+    "queue_pending", "gpus_idle",
+]
+
+
 def _append(row: dict) -> None:
     row["ts"] = datetime.now().isoformat(timespec="seconds")
-    df = pd.DataFrame([row])
+    ordered = {c: row.get(c, "") for c in PROBE_COLUMNS}
+    ordered.update({k: v for k, v in row.items() if k not in PROBE_COLUMNS})
     header = not os.path.exists(PROBE_CSV)
     os.makedirs(os.path.dirname(PROBE_CSV), exist_ok=True)
-    df.to_csv(PROBE_CSV, mode="a", header=header, index=False)
-    print(f"[probe] recorded: {row}")
+    pd.DataFrame([ordered]).to_csv(PROBE_CSV, mode="a", header=header, index=False)
+    print(f"[probe] recorded: {ordered}")
 
 
 def probe_small() -> None:

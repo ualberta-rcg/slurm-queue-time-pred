@@ -50,3 +50,7 @@ class Anonymizer:
     def account_id_int(self, value: str) -> int:
         """Integer id (original CSVs encoded accounts as ints)."""
         return int(hmac.new(self.salt, f"a:{value}".encode(), hashlib.sha256).hexdigest()[:8], 16)
+
+    def user_id_int(self, value: str) -> int:
+        """Integer id for a user (hashed; same scheme as accounts)."""
+        return int(hmac.new(self.salt, f"u:{value}".encode(), hashlib.sha256).hexdigest()[:8], 16)

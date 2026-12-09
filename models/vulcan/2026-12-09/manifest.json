@@ -1,7 +1,7 @@
 {
   "cluster": "vulcan",
-  "created": "2026-12-09T13:52:35",
-  "git_sha": "2d8ded0",
+  "created": "2026-12-09T13:58:22",
+  "git_sha": "3e6a224",
   "model": "lightgbm-quantile p10/p50/p90 + mlp baseline",
   "features": [
     "submit_time",
@@ -89,7 +89,7 @@
   ],
   "target": "log10(poll_wait_sec)",
   "calibration": {
-    "log10_halfwidth": 1.2031592728496499
+    "log10_halfwidth": 1.2609311430736807
   },
   "train_days": [
     "2026-03-30",

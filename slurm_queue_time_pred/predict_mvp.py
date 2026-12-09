@@ -87,8 +87,17 @@ def main() -> None:
     parser.add_argument("--account", default=os.environ.get("SLURMQP_ACCOUNT", "aip-rahimk"))
     parser.add_argument("--cpus", type=float, default=None)
     parser.add_argument("--mem-gb", type=float, default=None)
-    parser.add_argument("--gpus", type=float, default=None)
+    parser.add_argument("--gpus", type=float, default=None,
+                        help="total GPUs across all nodes")
+    parser.add_argument("--nodes", type=float, default=None,
+                        help="number of nodes (gpus/cpus/mem are totals)")
     parser.add_argument("--timelimit", default=None, help="e.g. 4:00:00 or 240 (minutes)")
+    parser.add_argument("--fairshare", type=float, default=None,
+                        help="your current FairShare (sshare); auto-fetched if omitted")
+    parser.add_argument("--rawusage", type=float, default=None,
+                        help="your current RawUsage (sshare); auto-fetched if omitted")
+    parser.add_argument("--effectvusage", type=float, default=None,
+                        help="your current EffectvUsage (sshare); auto-fetched if omitted")
 
     args = parser.parse_args()
 
@@ -122,10 +131,13 @@ def main() -> None:
         from slurm_queue_time_pred.collect.parsing import parse_slurm_dt
         from slurm_queue_time_pred.collect.user_view import routed_partition
 
+        nodes_f = args.nodes if args.nodes is not None else 1.0
         spec = [f"--account={args.account}",
-                f"--cpus-per-task={int(cpus)}", f"--mem={int(mem_gb)}G",
+                f"--cpus-per-task={max(int(cpus / nodes_f), 1)}",
+                f"--mem={max(int(mem_gb / nodes_f), 1)}G",
                 f"--time={timelimit}"] + (
-            [f"--gres=gpu:l40s:{int(gpus)}"] if gpus else [])
+            [f"--gres=gpu:l40s:{max(int(gpus / nodes_f), 1)}"] if gpus else []) + (
+            [f"--nodes={int(nodes_f)}"] if nodes_f > 1 else [])
         proc = _sp.run(["sbatch", "--test-only", *spec, "--wrap=true"],
                        capture_output=True, text=True, timeout=150.0, check=True)
         test_out = proc.stdout + proc.stderr
@@ -149,12 +161,15 @@ def main() -> None:
         mem_mb=mem_gb * 1024.0,
         gpus=gpus,
         timelimit_sec=timelimit_sec,
+        nodes=args.nodes if args.nodes is not None else 1.0,
     )
     if est_wait is not None:
         row["slurm_estimate_wait_sec"] = est_wait
 
     # user-visible serving block — NO Thanos: everything a regular user can
-    # see (sinfo/squeue/sshare), matching the uv_* training feature space
+    # see (sinfo/squeue/sshare), matching the uv_* training feature space.
+    # The user's own current numbers arrive via flags (verbatim) or are
+    # auto-fetched from sshare for the invoking user.
     try:
         from slurm_queue_time_pred.collect import user_view
         from slurm_queue_time_pred.collect.live import _trend_features
@@ -163,6 +178,12 @@ def main() -> None:
         uv.update(_trend_features(uv))
         for k, v in uv.items():
             row[k] = v
+        if args.fairshare is not None:
+            row["uv_user_fairshare"] = args.fairshare
+        if args.rawusage is not None:
+            row["uv_user_rawusage"] = args.rawusage
+        if args.effectvusage is not None:
+            row["uv_user_effectvusage"] = args.effectvusage
     except Exception as exc:
         print(f"warning: user_view features unavailable: {exc}", file=sys.stderr)
 

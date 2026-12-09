@@ -1,8 +1,8 @@
 {
   "n_rows": {
-    "train": 133246,
-    "valid": 21837,
-    "test": 24751
+    "train": 123108,
+    "valid": 19157,
+    "test": 24753
   },
   "features": [
     "submit_time",
@@ -90,17 +90,17 @@
   ],
   "target": "log10(poll_wait_sec)",
   "lightgbm": {
-    "test_log10_mse": 0.40227976622735245,
-    "constant_baseline_log10_mse": 0.48271478613717733,
-    "improvement_over_constant": 0.166630528460686,
-    "calibrated_halfwidth_log10": 1.2031592728496499,
-    "calibrated_p10_p90_coverage": 0.9386287422730395,
-    "raw_p10_p90_coverage": 0.9139832734030948,
-    "median_abs_error_sec": 25498.468771646687,
-    "p90_abs_error_sec": 72428.76890157584
+    "test_log10_mse": 0.36903802331690605,
+    "constant_baseline_log10_mse": 0.4625654777646038,
+    "improvement_over_constant": 0.20219289796480058,
+    "calibrated_halfwidth_log10": 1.2609311430736807,
+    "calibrated_p10_p90_coverage": 0.9561669292610997,
+    "raw_p10_p90_coverage": 0.9075263604411586,
+    "median_abs_error_sec": 16759.60969844833,
+    "p90_abs_error_sec": 68769.383880707
   },
   "mlp": {
-    "test_log10_mse": 829288957987103.9,
-    "best_valid_log10_mse": 2.104945182800293
+    "test_log10_mse": 1135265708853542.2,
+    "best_valid_log10_mse": 1.2051817178726196
   }
 }

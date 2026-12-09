@@ -153,6 +153,21 @@ def capture_live() -> str:
         # global uv_* block + per-row user fairshare (hashed key join)
         for k, v in uv.items():
             base[k] = v
+        # submitter's own running usage at capture time (parity with enrich)
+        try:
+            from slurm_queue_time_pred.collect.user_view import user_running_usage
+
+            run_usage = user_running_usage()
+            base["uv_user_used_cores"] = pending["user"].map(
+                lambda u: run_usage.get(u, {}).get("cores", np.nan))
+            base["uv_user_used_gpus"] = pending["user"].map(
+                lambda u: run_usage.get(u, {}).get("gpus", np.nan))
+            base["uv_user_usage_share"] = base["uv_user_used_cores"] / uv.get(
+                "uv_cpus_alloc", np.nan)
+        except Exception:
+            base["uv_user_used_cores"] = np.nan
+            base["uv_user_used_gpus"] = np.nan
+            base["uv_user_usage_share"] = np.nan
         anon_users = Anonymizer()
         base["uv_user_fairshare"] = pending["user"].map(
             lambda u: uv_by_user.get(u, {}).get("fairshare", np.nan))
@@ -179,11 +194,13 @@ def live_feature_row(
     gpus: float,
     timelimit_sec: float,
     priority: float | None = None,
+    nodes: float = 1.0,
 ) -> tuple[pd.Series, pd.DataFrame]:
     """Feature vector for a hypothetical job against the current queue.
 
     Returns (feature_row, full_snapshot) — the row includes all q_*/r_*
-    columns plus the base columns the model expects.
+    columns plus the base columns the model expects. `gpus`/`cpus`/`mem_mb`
+    are TOTALS across `nodes` nodes.
     """
     df = _run_squeue()
     T = datetime.now()
@@ -215,7 +232,7 @@ def live_feature_row(
     base["req_cpus"] = float(cpus)
     base["req_mem_total"] = float(mem_mb)
     base["req_mem_per_cpu"] = float(mem_mb) / float(cpus)
-    base["alloc_nodes"] = 1.0
+    base["alloc_nodes"] = float(nodes)
     base["priority_x"] = spec["priority"].iloc[0]
     base["priority_y"] = spec["priority"].iloc[0]
     base["timelimit_sec"] = float(timelimit_sec)

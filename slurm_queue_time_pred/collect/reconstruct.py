@@ -142,6 +142,7 @@ def prepare(history: pd.DataFrame) -> pd.DataFrame:
     anon = Anonymizer()
     df["account"] = df["Account"].map(anon.account)
     df["account_id"] = df["Account"].map(anon.account_id_int)
+    df["user_id"] = df["User"].map(anon.user_id_int)
     df["reason_code"] = df["Reason"].map(reason_code)
     # still-running jobs: estimate end as start + timelimit
     no_end = df["end"].isna() & (df["timelimit_sec"] > 0)
@@ -163,6 +164,7 @@ def _snap_frame(sub: pd.DataFrame) -> pd.DataFrame:
     out["partition_id_x"] = codes
     out["partition_id_y"] = codes
     out["account_id"] = sub["account_id"]
+    out["user_id"] = sub["user_id"]
     out["req_cpus"] = sub["cpus"]
     out["req_mem_total"] = sub["mem_mb"]
     out["req_mem_per_cpu"] = sub["mem_mb"] / sub["cpus"]

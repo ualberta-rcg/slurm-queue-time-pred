@@ -111,6 +111,19 @@ def enrich_snapshots() -> str:
             columns={a: anon.account_id_int(a) for a in wide.columns}
         )
 
+    # --- per-user usage history (hashed before anything else) --------------
+    user_frames = {}
+    for metric, uv_name in (
+        ("slurm_job:used_core:sum_user_account", "uv_user_used_cores"),
+        ("slurm_job:used_gpu:sum_user_account", "uv_user_used_gpus"),
+        ("slurm_job:allocated_memory:sum_user_account", "uv_user_used_mem"),
+    ):
+        wide = query_range_raw(metric, start, end, step="6h", label_key="user")
+        print(f"[enrich] {metric}: {wide.shape[0]} times x {wide.shape[1]} users")
+        user_frames[uv_name] = wide.rename(
+            columns={u: anon.user_id_int(u) for u in wide.columns}
+        )
+
     # --- join and write -----------------------------------------------------
     n_ok = 0
     for f in files:
@@ -128,6 +141,23 @@ def enrich_snapshots() -> str:
                 df[uv_name] = df["account_id"].map(
                     lambda aid: row.get(aid, np.nan)
                 )
+        # submitter's own usage at T (hashed user join)
+        for uv_name, wide in user_frames.items():
+            eligible = wide[(wide.index <= pd.Timestamp(t))
+                            & (wide.index >= pd.Timestamp(t) - timedelta(hours=6))]
+            if not len(eligible) or "user_id" not in df.columns:
+                df[uv_name] = np.nan
+            else:
+                row = eligible.iloc[-1]
+                df[uv_name] = df["user_id"].map(
+                    lambda uid: row.get(uid, np.nan)
+                )
+        # fairshare ingredient: user's usage share of the cluster's busy CPUs
+        # at T (same normalization live: uv_user_used_cores / uv_cpus_alloc)
+        if "uv_user_used_cores" in df and "uv_cpus_alloc" in df:
+            df["uv_user_usage_share"] = df["uv_user_used_cores"] / df["uv_cpus_alloc"]
+        else:
+            df["uv_user_usage_share"] = np.nan
         # trend deltas (user-visible concept: change over the last N hours)
         for uv_name, s in deltas.items():
             cur = df[uv_name].iloc[0] if uv_name in df else None

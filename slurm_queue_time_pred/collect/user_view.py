@@ -149,6 +149,72 @@ def user_fairshare(user: str, account: str | None = None) -> dict[str, float]:
     }
 
 
+def gpus_usable() -> float:
+    """GPUs that could actually host another job (vulcan-status heuristic).
+
+    A free GPU is only usable if its node also has the GPU-proportional
+    share of CPU and memory free. Source: `scontrol -o show nodes`
+    (user-visible), mirroring vulcan-motd-bake.
+    """
+    usable = 0.0
+    try:
+        out = _run(["scontrol", "-o", "show", "nodes"], timeout=90.0)
+    except Exception:
+        return float("nan")
+    for line in out.splitlines():
+        cfg_gpus = alloc_gpus = cfg_cpus = alloc_cpus = real_mem = alloc_mem = 0.0
+        for tok in line.split():
+            if tok.startswith("CfgTRES="):
+                m = re.search(r"gres/gpu=(\d+)", tok)
+                if m:
+                    cfg_gpus = float(m.group(1))
+                m = re.search(r"cpu=(\d+)", tok)
+                if m:
+                    cfg_cpus = float(m.group(1))
+            elif tok.startswith("AllocTRES="):
+                m = re.search(r"gres/gpu=(\d+)", tok)
+                if m:
+                    alloc_gpus = float(m.group(1))
+                m = re.search(r"cpu=(\d+)", tok)
+                if m:
+                    alloc_cpus = float(m.group(1))
+            elif tok.startswith("RealMemory="):
+                real_mem = float(tok.split("=")[1])
+            elif tok.startswith("AllocMem="):
+                alloc_mem = float(tok.split("=")[1])
+        if cfg_gpus <= 0:
+            continue
+        cpu_per = cfg_cpus / cfg_gpus
+        mem_per = real_mem / cfg_gpus if real_mem > 0 else 0.0
+        free = cfg_gpus - alloc_gpus
+        by_cpu = int((cfg_cpus - alloc_cpus) / cpu_per) if cpu_per > 0 else 0
+        by_mem = int((real_mem - alloc_mem) / mem_per) if mem_per > 0 else 0
+        usable += max(min(free, by_cpu, by_mem), 0)
+    return usable
+
+
+def user_running_usage() -> dict[str, dict[str, float]]:
+    """Per-user running core/GPU usage from squeue (visible to everyone).
+
+    Keys are plaintext usernames — callers hash before persisting.
+    """
+    usage: dict[str, dict[str, float]] = {}
+    try:
+        out = _run(["squeue", "-h", "-t", "R", "-o", "%u %C %b"], timeout=60.0)
+    except Exception:
+        return usage
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 2:
+            continue
+        user, cpus = parts[0], float(parts[1])
+        gres = parts[2] if len(parts) > 2 else ""
+        d = usage.setdefault(user, {"cores": 0.0, "gpus": 0.0})
+        d["cores"] += cpus
+        d["gpus"] += _gres_gpus(gres)
+    return usage
+
+
 def time_features(when: datetime) -> dict[str, float]:
     """Cyclical calendar features — identical at train and serve time."""
     hod = when.hour + when.minute / 60.0
@@ -166,6 +232,7 @@ def snapshot(user: str | None = None, account: str | None = None) -> dict:
     out: dict = {}
     out.update(cluster_state())
     out.update(queue_state())
+    out["uv_gpus_usable"] = gpus_usable()
     if user:
         out.update(user_fairshare(user, account))
     out.update(time_features(datetime.now()))

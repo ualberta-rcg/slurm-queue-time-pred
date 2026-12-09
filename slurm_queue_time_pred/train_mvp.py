@@ -31,6 +31,10 @@ LEAKY_COLUMNS = {
     "run_time_sec", "poll_wait", "end_time", "state", "priority_x",
     "job_augment_id", "job_summary_id", "elapsed_sec", "reason_code",
     "source", "slurm_estimate_wait_sec", "cluster_id",
+    # priority is source-inconsistent: sacct-history scale in reconstruction
+    # vs million-scale live squeue %Q (which embeds fairshare). Drop until
+    # the model is trained on live data with a consistent scale.
+    "priority_y",
 }
 DATE_FEATURES = ["submit_time", "eligible_time", "poll_time"]
 ID_COLUMNS = {"job_unique_id", "account_id", "partition_id_x", "partition_id_y",
@@ -46,12 +50,16 @@ def default_data_dir() -> str:
 
 
 def load_snapshots(data_dir: str) -> pd.DataFrame:
-    files = sorted(glob.glob(os.path.join(data_dir, CLUSTER, "snapshots", "*.csv")))
+    # prefer Thanos-enriched snapshots when present
+    for sub in ("snapshots_enriched", "snapshots"):
+        files = sorted(glob.glob(os.path.join(data_dir, CLUSTER, sub, "*.csv")))
+        if files:
+            break
     if not files:
-        raise SystemExit(f"no snapshot CSVs under {data_dir}/{CLUSTER}/snapshots — run collect first")
+        raise SystemExit(f"no snapshot CSVs under {data_dir}/{CLUSTER}/snapshots* — run collect first")
     frames = []
     for f in files:
-        df = pd.read_csv(f)
+        df = pd.read_csv(f, low_memory=False)
         df["_poll_day"] = os.path.basename(f).rsplit(".", 1)[0].rsplit("_", 1)[-1]
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
@@ -62,7 +70,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     for c in df.columns:
         if c.startswith("_") or c in LEAKY_COLUMNS or c in ID_COLUMNS:
             continue
-        if c in ("poll_wait_sec",):
+        if c in ("poll_wait_sec", "y", "poll_wait"):
             continue
         if df[c].dtype == object and c not in DATE_FEATURES:
             continue
@@ -192,13 +200,20 @@ def main() -> None:
     p50 = preds[0.5]
     mse = float(np.mean((yte - p50) ** 2))
     const = float(np.mean((yte - ytr.mean()) ** 2))
-    within = float(np.mean((preds[0.1] <= yte) & (yte <= preds[0.9])))
+    # conformal-style calibration: symmetric log10 half-width from VALIDATION
+    # residuals of the p50 model, so the interval reflects real uncertainty
+    p50_va = fitted[0.5].predict(Xva)
+    halfwidth = float(np.percentile(np.abs(yva - p50_va), 90))
+    within = float(np.mean((p50 - halfwidth <= yte) & (yte <= p50 + halfwidth)))
+    raw_within = float(np.mean((preds[0.1] <= yte) & (yte <= preds[0.9])))
     err_sec = np.abs(10 ** p50 - 10 ** yte)
     metrics["lightgbm"] = {
         "test_log10_mse": mse,
         "constant_baseline_log10_mse": const,
         "improvement_over_constant": (const - mse) / const if const else None,
-        "p10_p90_coverage": within,
+        "calibrated_halfwidth_log10": halfwidth,
+        "calibrated_p10_p90_coverage": within,
+        "raw_p10_p90_coverage": raw_within,
         "median_abs_error_sec": float(np.median(err_sec)),
         "p90_abs_error_sec": float(np.percentile(err_sec, 90)),
     }
@@ -240,6 +255,7 @@ def main() -> None:
             "model": "lightgbm-quantile p10/p50/p90 + mlp baseline",
             "features": features,
             "target": "log10(poll_wait_sec)",
+            "calibration": {"log10_halfwidth": metrics["lightgbm"]["calibrated_halfwidth_log10"]},
             "train_days": sorted(train_df["_poll_day"].unique()),
             "test_days": sorted(test_df["_poll_day"].unique()),
             "data_source": "reconstructed",

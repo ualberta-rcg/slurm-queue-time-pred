@@ -1,7 +1,7 @@
 {
   "cluster": "vulcan",
-  "created": "2026-12-09T12:22:24",
-  "git_sha": "ffcc965",
+  "created": "2026-12-09T13:27:58",
+  "git_sha": "3e9e31d",
   "model": "lightgbm-quantile p10/p50/p90 + mlp baseline",
   "features": [
     "submit_time",
@@ -9,7 +9,6 @@
     "req_mem_total",
     "req_mem_per_cpu",
     "alloc_nodes",
-    "priority_y",
     "eligible_time",
     "poll_time",
     "q_jobs_above",
@@ -60,9 +59,27 @@
     "r_p_gpu_hours_above",
     "r_a_gpu_hours_above",
     "r_p_a_gpu_hours_above",
-    "y"
+    "measured_slurm_cpus_alloc",
+    "measured_slurm_cpus_idle",
+    "measured_slurm_cpus_total",
+    "measured_slurm_gpus_alloc",
+    "measured_slurm_gpus_idle",
+    "measured_slurm_gpus_total",
+    "measured_slurm_nodes_alloc",
+    "measured_slurm_nodes_mix",
+    "measured_slurm_nodes_idle",
+    "measured_slurm_nodes_drain",
+    "measured_slurm_nodes_down",
+    "measured_slurm_queue_pending",
+    "measured_slurm_queue_running",
+    "measured_slurm_scheduler_cycle_per_minute",
+    "measured_slurm_account_levelfs",
+    "measured_slurm_account_normusage"
   ],
   "target": "log10(poll_wait_sec)",
+  "calibration": {
+    "log10_halfwidth": 1.2968285207204906
+  },
   "train_days": [
     "2026-03-30",
     "2026-04-02",

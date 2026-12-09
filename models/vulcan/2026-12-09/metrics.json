@@ -10,7 +10,6 @@
     "req_mem_total",
     "req_mem_per_cpu",
     "alloc_nodes",
-    "priority_y",
     "eligible_time",
     "poll_time",
     "q_jobs_above",
@@ -61,19 +60,36 @@
     "r_p_gpu_hours_above",
     "r_a_gpu_hours_above",
     "r_p_a_gpu_hours_above",
-    "y"
+    "measured_slurm_cpus_alloc",
+    "measured_slurm_cpus_idle",
+    "measured_slurm_cpus_total",
+    "measured_slurm_gpus_alloc",
+    "measured_slurm_gpus_idle",
+    "measured_slurm_gpus_total",
+    "measured_slurm_nodes_alloc",
+    "measured_slurm_nodes_mix",
+    "measured_slurm_nodes_idle",
+    "measured_slurm_nodes_drain",
+    "measured_slurm_nodes_down",
+    "measured_slurm_queue_pending",
+    "measured_slurm_queue_running",
+    "measured_slurm_scheduler_cycle_per_minute",
+    "measured_slurm_account_levelfs",
+    "measured_slurm_account_normusage"
   ],
   "target": "log10(poll_wait_sec)",
   "lightgbm": {
-    "test_log10_mse": 0.003055945544824989,
+    "test_log10_mse": 0.4176964383451104,
     "constant_baseline_log10_mse": 0.48271478613717733,
-    "improvement_over_constant": 0.99366925225291,
-    "p10_p90_coverage": 0.16019554765464022,
-    "median_abs_error_sec": 2078.9044240433577,
-    "p90_abs_error_sec": 6035.977401990152
+    "improvement_over_constant": 0.13469309343590338,
+    "calibrated_halfwidth_log10": 1.2968285207204906,
+    "calibrated_p10_p90_coverage": 0.9558805704820007,
+    "raw_p10_p90_coverage": 0.8320471900125247,
+    "median_abs_error_sec": 29221.277139916485,
+    "p90_abs_error_sec": 85543.63550833683
   },
   "mlp": {
-    "test_log10_mse": 1395533938667247.8,
-    "best_valid_log10_mse": 0.08083539456129074
+    "test_log10_mse": NaN,
+    "best_valid_log10_mse": Infinity
   }
 }

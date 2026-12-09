@@ -9,8 +9,10 @@ against the current queue — this is what predict uses.
 
 from __future__ import annotations
 
+import glob
 import gzip
 import os
+import re
 import subprocess
 from datetime import datetime
 
@@ -201,6 +203,58 @@ def live_feature_row(
     base["partition_id_x"] = codes[-1]
     base["partition_id_y"] = codes[-1]
     return pd.concat([base, row]), combined
+
+
+def label_live_captures(min_age_days: float = 1.0) -> int:
+    """Fill poll_wait_sec on live captures whose jobs have since started.
+
+    One batched sacct call per capture file (paced — be light on slurmdbd).
+    Jobs still pending at label time are left NaN and retried next pass;
+    cancelled-while-pending are marked censored and excluded by training.
+    """
+    import time
+
+    from slurm_queue_time_pred.collect.parsing import parse_slurm_dt as pdt
+
+    live_dir = os.path.join(data_dir(), CLUSTER, "live")
+    if not os.path.isdir(live_dir):
+        return 0
+    cutoff = datetime.now() - pd.Timedelta(days=min_age_days)
+    labeled = 0
+    for path in sorted(glob.glob(os.path.join(live_dir, "*.csv"))):
+        df = pd.read_csv(path)
+        if "poll_wait_sec" in df.columns and df["poll_wait_sec"].notna().any():
+            continue  # already labeled
+        m = re.search(r"_(\d{8}T\d{6})\.csv$", os.path.basename(path))
+        if not m:
+            continue
+        captured = datetime.strptime(m.group(1), "%Y%m%dT%H%M%S")
+        if captured > cutoff:
+            continue  # too fresh; jobs may not have started yet
+        ids = df["job_unique_id"].astype(int).tolist()
+        wait = {}
+        for i in range(0, len(ids), 1000):
+            chunk = ",".join(map(str, ids[i:i + 1000]))
+            out = subprocess.run(
+                ["sacct", "-j", chunk, "-X", "--parsable2", "--noheader",
+                 "-o", "JobIDRaw,Start,State"],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            for ln in out.splitlines():
+                if not ln.strip():
+                    continue
+                jid, start_s, state = ln.split("|")[:3]
+                start = pdt(start_s)
+                if start is not None:
+                    wait[int(float(jid))] = (start - captured).total_seconds()
+            time.sleep(2)  # pacing between chunks
+        df["poll_wait_sec"] = df["job_unique_id"].astype(int).map(wait)
+        df.loc[df["poll_wait_sec"] < 0, "poll_wait_sec"] = np.nan
+        df.to_csv(path, index=False)
+        n = int(df["poll_wait_sec"].notna().sum())
+        labeled += n
+        print(f"[label] {os.path.basename(path)}: {n}/{len(df)} jobs labeled")
+    return labeled
 
 
 def _median_priority(pending: pd.DataFrame) -> float:

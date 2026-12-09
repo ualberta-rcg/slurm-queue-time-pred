@@ -23,6 +23,9 @@ def main() -> None:
 
     sub.add_parser("capture-live", help="current queue -> unlabeled live CSV")
 
+    p_label = sub.add_parser("label-live", help="fill poll_wait_sec on old live captures")
+    p_label.add_argument("--min-age-days", type=float, default=1.0)
+
     args = parser.parse_args()
 
     from slurm_queue_time_pred.collect import live, reconstruct
@@ -33,6 +36,8 @@ def main() -> None:
         reconstruct.build_snapshots(ordering=args.ordering)
     elif args.cmd == "capture-live":
         live.capture_live()
+    elif args.cmd == "label-live":
+        live.label_live_captures(min_age_days=args.min_age_days)
 
 
 if __name__ == "__main__":

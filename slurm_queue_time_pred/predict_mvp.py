@@ -119,13 +119,13 @@ def main() -> None:
         timelimit_sec=timelimit_sec,
     )
 
-    x = pd.Series(index=features, dtype=float)
-    for col in features:
-        x[col] = row[col] if col in row.index else np.nan
+    raw = {col: (row[col] if col in row.index else np.nan) for col in features}
     for c in DATE_FEATURES:
-        if c in x.index:
-            x[c] = pd.to_datetime(x[c]).timestamp() if pd.notna(x[c]) else np.nan
-    X = x.to_numpy(dtype=np.float64).reshape(1, -1)
+        if c in raw and isinstance(raw[c], str) and raw[c]:
+            raw[c] = pd.to_datetime(raw[c]).timestamp()
+        elif c in raw:
+            raw[c] = np.nan
+    X = np.array([[float(raw[c]) for c in features]])
 
     preds = {}
     for alpha in (10, 50, 90):

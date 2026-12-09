@@ -95,6 +95,8 @@ def chronological_split(df: pd.DataFrame, test_frac: float = 0.1, valid_frac: fl
 
 
 def train_lightgbm(Xtr, ytr, Xva, yva, alpha: float):
+    """Native lgb.train API (not the sklearn wrapper) — avoids the
+    lightgbm-4.5/sklearn-1.8 check_X_y incompatibility, handles NaN natively."""
     import lightgbm as lgb
 
     params = dict(
@@ -102,12 +104,12 @@ def train_lightgbm(Xtr, ytr, Xva, yva, alpha: float):
         num_leaves=63, min_data_in_leaf=50, feature_fraction=0.9,
         bagging_fraction=0.8, bagging_freq=1, verbose=-1,
     )
-    model = lgb.LGBMRegressor(n_estimators=2000, **params)
-    model.fit(
-        Xtr, ytr, eval_set=[(Xva, yva)],
+    dtrain = lgb.Dataset(Xtr, label=ytr)
+    dvalid = lgb.Dataset(Xva, label=yva, reference=dtrain)
+    return lgb.train(
+        params, dtrain, num_boost_round=2000, valid_sets=[dvalid],
         callbacks=[lgb.early_stopping(100, verbose=False)],
     )
-    return model
 
 
 def train_mlp(Xtr, ytr, Xva, yva, features, epochs=50, batch_size=1024):
@@ -208,7 +210,7 @@ def main() -> None:
     out_dir = os.path.join(args.out_root, datetime.now().strftime("%Y-%m-%d"))
     os.makedirs(out_dir, exist_ok=True)
     for alpha, m in fitted.items():
-        m.booster_.save_model(os.path.join(out_dir, f"model_p{int(alpha*100)}.lgb"))
+        m.save_model(os.path.join(out_dir, f"model_p{int(alpha*100)}.lgb"))
 
     # --- MLP baseline -------------------------------------------------------
     try:

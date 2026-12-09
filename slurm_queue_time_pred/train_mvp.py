@@ -17,6 +17,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import subprocess
 from datetime import datetime
 
@@ -52,18 +53,35 @@ def default_data_dir() -> str:
     )
 
 
+def _poll_day_of(path: str) -> str:
+    """'jobs_vulcan_2026-12-08.csv' / 'jobs_vulcan_live_20261209T1219.csv' -> day."""
+    name = os.path.basename(path)
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", name)
+    if m:
+        return m.group(1)
+    m = re.search(r"(\d{8})T\d{6}", name)
+    return f"{m.group(1)[:4]}-{m.group(1)[4:6]}-{m.group(1)[6:]}" if m else name
+
+
 def load_snapshots(data_dir: str) -> pd.DataFrame:
-    # prefer Thanos-enriched snapshots when present
+    """Enriched recon snapshots + labeled live captures (one frame)."""
+    frames = []
     for sub in ("snapshots_enriched", "snapshots"):
         files = sorted(glob.glob(os.path.join(data_dir, CLUSTER, sub, "*.csv")))
         if files:
             break
     if not files:
         raise SystemExit(f"no snapshot CSVs under {data_dir}/{CLUSTER}/snapshots* — run collect first")
-    frames = []
     for f in files:
         df = pd.read_csv(f, low_memory=False)
-        df["_poll_day"] = os.path.basename(f).rsplit(".", 1)[0].rsplit("_", 1)[-1]
+        df["_poll_day"] = _poll_day_of(f)
+        frames.append(df)
+    live_files = sorted(glob.glob(os.path.join(data_dir, CLUSTER, "live", "*.csv")))
+    for f in live_files:
+        df = pd.read_csv(f, low_memory=False)
+        if "poll_wait_sec" not in df.columns or not df["poll_wait_sec"].notna().any():
+            continue  # not yet labeled
+        df["_poll_day"] = _poll_day_of(f)
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
 
@@ -128,6 +146,12 @@ def train_mlp(Xtr, ytr, Xva, yva, features, epochs=50, batch_size=1024):
     from torch.utils.data import DataLoader, TensorDataset
 
     from slurm_queue_time_pred.wait_time_prediction.model import NN
+
+    # torch can't digest NaN — impute with train-column medians
+    med = np.nanmedian(Xtr, axis=0)
+    med = np.where(np.isnan(med), 0.0, med)
+    Xtr = np.where(np.isnan(Xtr), med, Xtr)
+    Xva = np.where(np.isnan(Xva), med, Xva)
 
     mus = Xtr.mean(axis=0, keepdims=True)
     sigmas = Xtr.std(axis=0, keepdims=True) + 1e-4

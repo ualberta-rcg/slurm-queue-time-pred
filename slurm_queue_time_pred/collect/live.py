@@ -107,6 +107,19 @@ def capture_live() -> str:
     running = df[df["state"] == "R"].copy()
     # squeue %S is the actual start time for running jobs
     running["start"] = running["est_start"].fillna(pd.Timestamp(T))
+
+    # user-visible serving block (same feature space predict uses)
+    from slurm_queue_time_pred.collect import user_view
+
+    uv = user_view.snapshot()
+    sshare = user_view.sshare_table()
+    uv_by_user: dict[str, dict] = {}
+    for (_acct, usr), vals in sshare.items():
+        # keep the first row per user that actually has a FairShare value
+        if usr not in uv_by_user or uv_by_user[usr].get("fairshare") != uv_by_user[usr].get("fairshare"):
+            uv_by_user[usr] = vals
+    # trend features from our own recent captures (user-visible data we kept)
+    uv.update(_trend_features(uv))
     out_path = ""
     if len(pending):
         feats = compute_augmented_features(pending, running, T, ordering="priority")
@@ -137,6 +150,16 @@ def capture_live() -> str:
         base["source"] = "live"
         for col in SSHARE_COLUMNS:
             base[col] = np.nan
+        # global uv_* block + per-row user fairshare (hashed key join)
+        for k, v in uv.items():
+            base[k] = v
+        anon_users = Anonymizer()
+        base["uv_user_fairshare"] = pending["user"].map(
+            lambda u: uv_by_user.get(u, {}).get("fairshare", np.nan))
+        base["uv_user_effectvusage"] = pending["user"].map(
+            lambda u: uv_by_user.get(u, {}).get("effectvusage", np.nan))
+        base["uv_user_rawusage"] = pending["user"].map(
+            lambda u: uv_by_user.get(u, {}).get("rawusage", np.nan))
         snap = pd.concat([base, feats], axis=1)
         out_dir = os.path.join(data_dir(), CLUSTER, "live")
         os.makedirs(out_dir, exist_ok=True)
@@ -255,6 +278,39 @@ def label_live_captures(min_age_days: float = 1.0) -> int:
         labeled += n
         print(f"[label] {os.path.basename(path)}: {n}/{len(df)} jobs labeled")
     return labeled
+
+
+def _trend_features(current: dict) -> dict:
+    """1h/6h deltas of queue/cluster state from our own past captures."""
+    import glob as _glob
+
+    live_dir = os.path.join(data_dir(), CLUSTER, "live")
+    files = sorted(_glob.glob(os.path.join(live_dir, "*.csv")))[-8:]
+    history: list[tuple[datetime, dict]] = []
+    for f in files:
+        try:
+            m = re.search(r"_(\d{8}T\d{6})\.csv$", os.path.basename(f))
+            if not m:
+                continue
+            ts = datetime.strptime(m.group(1), "%Y%m%dT%H%M%S")
+            head = pd.read_csv(f, nrows=1)
+            row = {c: head[c].iloc[0] for c in head.columns
+                   if c.startswith("uv_") and not c.startswith("uv_user")
+                   and not c.startswith("uv_hour") and not c.startswith("uv_dow")}
+            history.append((ts, row))
+        except Exception:
+            continue
+    out: dict = {}
+    now = datetime.now()
+    for label, hours in (("1h", 1), ("6h", 6)):
+        for ts, row in reversed(history):
+            age = (now - ts).total_seconds() / 3600.0
+            if hours - 1.5 < age <= hours + 1.5:
+                for k, v in row.items():
+                    if isinstance(v, (int, float)) and k in current:
+                        out[f"{k}_delta_{label}"] = float(current[k]) - float(v)
+                break
+    return out
 
 
 def _median_priority(pending: pd.DataFrame) -> float:

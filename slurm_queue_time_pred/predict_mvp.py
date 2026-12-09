@@ -111,6 +111,37 @@ def main() -> None:
 
     from slurm_queue_time_pred.collect.live import live_feature_row
 
+    # Slurm's own backfill-simulator answer for THIS spec (--test-only:
+    # zero queue impact) — a feature the model learns to correct. The
+    # routing warning also tells us the real partition Vulcan assigns, so
+    # it must run BEFORE the scope features are built.
+    try:
+        import subprocess as _sp
+        from datetime import datetime as _dt
+
+        from slurm_queue_time_pred.collect.parsing import parse_slurm_dt
+        from slurm_queue_time_pred.collect.user_view import routed_partition
+
+        spec = [f"--account={args.account}",
+                f"--cpus-per-task={int(cpus)}", f"--mem={int(mem_gb)}G",
+                f"--time={timelimit}"] + (
+            [f"--gres=gpu:l40s:{int(gpus)}"] if gpus else [])
+        proc = _sp.run(["sbatch", "--test-only", *spec, "--wrap=true"],
+                       capture_output=True, text=True, timeout=150.0, check=True)
+        test_out = proc.stdout + proc.stderr
+        m_est = re.search(r"start at (\S+)", test_out)
+        est_wait = None
+        if m_est:
+            est = parse_slurm_dt(m_est.group(1))
+            if est:
+                est_wait = max((est - _dt.now()).total_seconds(), 0.0)
+        routed = routed_partition(spec)
+        if routed:
+            partition = routed
+    except Exception as exc:
+        print(f"warning: sbatch --test-only unavailable: {exc}", file=sys.stderr)
+        est_wait = None
+
     row, _snapshot = live_feature_row(
         partition=partition,
         account_plain=args.account,
@@ -119,44 +150,21 @@ def main() -> None:
         gpus=gpus,
         timelimit_sec=timelimit_sec,
     )
+    if est_wait is not None:
+        row["slurm_estimate_wait_sec"] = est_wait
 
-    # Slurm's own backfill-simulator answer for THIS spec (--test-only:
-    # zero queue impact) — a feature the model learns to correct
+    # user-visible serving block — NO Thanos: everything a regular user can
+    # see (sinfo/squeue/sshare), matching the uv_* training feature space
     try:
-        import subprocess as _sp
-        from datetime import datetime as _dt
+        from slurm_queue_time_pred.collect import user_view
+        from slurm_queue_time_pred.collect.live import _trend_features
 
-        test_out = _sp.run(
-            ["sbatch", "--test-only", f"--account={args.account}",
-             f"--cpus-per-task={int(cpus)}", f"--mem={int(mem_gb)}G",
-             f"--time={timelimit}"]
-            + ([f"--gres=gpu:l40s:{int(gpus)}"] if gpus else []),
-            capture_output=True, text=True, timeout=150.0, check=True,
-        ).stdout
-        m_est = re.search(r"start at (\S+)", test_out)
-        if m_est:
-            from slurm_queue_time_pred.collect.parsing import parse_slurm_dt
-
-            est = parse_slurm_dt(m_est.group(1))
-            if est:
-                row["slurm_estimate_wait_sec"] = max(
-                    (est - _dt.now()).total_seconds(), 0.0)
+        uv = user_view.snapshot(user=os.environ.get("USER"), account=args.account)
+        uv.update(_trend_features(uv))
+        for k, v in uv.items():
+            row[k] = v
     except Exception as exc:
-        print(f"warning: sbatch --test-only unavailable: {exc}", file=sys.stderr)
-
-    # live measured context from Thanos (same features training was
-    # enriched with) — falls back to NaN if Thanos is unreachable
-    try:
-        from slurm_queue_time_pred.collect.anonymize import Anonymizer
-        from slurm_queue_time_pred.collect.thanos import CLUSTER_METRICS, instant
-
-        for metric in CLUSTER_METRICS:
-            row[f"measured_{metric}"] = instant(metric)
-        acct_id = Anonymizer().account_id_int(args.account)
-        for metric in ("slurm_account_levelfs", "slurm_account_normusage"):
-            row[f"measured_{metric}"] = instant(metric, account=args.account)
-    except Exception as exc:
-        print(f"warning: thanos live features unavailable: {exc}", file=sys.stderr)
+        print(f"warning: user_view features unavailable: {exc}", file=sys.stderr)
 
     raw = {col: (row[col] if col in row.index else np.nan) for col in features}
     for c in DATE_FEATURES:

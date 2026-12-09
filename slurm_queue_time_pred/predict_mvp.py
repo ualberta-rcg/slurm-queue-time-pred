@@ -120,6 +120,30 @@ def main() -> None:
         timelimit_sec=timelimit_sec,
     )
 
+    # Slurm's own backfill-simulator answer for THIS spec (--test-only:
+    # zero queue impact) — a feature the model learns to correct
+    try:
+        import subprocess as _sp
+        from datetime import datetime as _dt
+
+        test_out = _sp.run(
+            ["sbatch", "--test-only", f"--account={args.account}",
+             f"--cpus-per-task={int(cpus)}", f"--mem={int(mem_gb)}G",
+             f"--time={timelimit}"]
+            + ([f"--gres=gpu:l40s:{int(gpus)}"] if gpus else []),
+            capture_output=True, text=True, timeout=60.0, check=True,
+        ).stdout
+        m_est = re.search(r"start at (\S+)", test_out)
+        if m_est:
+            from slurm_queue_time_pred.collect.parsing import parse_slurm_dt
+
+            est = parse_slurm_dt(m_est.group(1))
+            if est:
+                row["slurm_estimate_wait_sec"] = max(
+                    (est - _dt.now()).total_seconds(), 0.0)
+    except Exception as exc:
+        print(f"warning: sbatch --test-only unavailable: {exc}", file=sys.stderr)
+
     # live measured context from Thanos (same features training was
     # enriched with) — falls back to NaN if Thanos is unreachable
     try:

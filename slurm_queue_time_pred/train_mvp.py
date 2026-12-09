@@ -30,10 +30,13 @@ LEAKY_COLUMNS = {
     "submit_wait_sec", "eligible_wait", "eligible_wait_sec", "run_time",
     "run_time_sec", "poll_wait", "end_time", "state", "priority_x",
     "job_augment_id", "job_summary_id", "elapsed_sec", "reason_code",
-    "source", "slurm_estimate_wait_sec", "cluster_id",
+    "source", "cluster_id",
     # priority is source-inconsistent: sacct-history scale in reconstruction
     # vs million-scale live squeue %Q (which embeds fairshare). Drop until
     # the model is trained on live data with a consistent scale.
+    # NOTE: slurm_estimate_wait_sec (squeue %S / sbatch --test-only) is NOT
+    # here — it's known at prediction time and is a legitimate feature the
+    # model can learn to correct (NaN on recon rows, LightGBM handles it).
     "priority_y",
 }
 DATE_FEATURES = ["submit_time", "eligible_time", "poll_time"]

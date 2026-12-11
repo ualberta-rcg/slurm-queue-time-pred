@@ -136,7 +136,7 @@ def to_matrix(df: pd.DataFrame, features: list[str]) -> np.ndarray:
     mat = np.empty((len(df), len(features)), dtype=np.float64)
     for j, c in enumerate(features):
         if c in df.columns:
-            arr = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=np.float64)
+            arr = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=np.float64, copy=True)
             arr[~np.isfinite(arr)] = np.nan
             mat[:, j] = arr
         else:

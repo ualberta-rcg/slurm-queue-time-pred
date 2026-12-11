@@ -26,7 +26,7 @@ import subprocess
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -664,8 +664,8 @@ def _replay_month_worker(args: tuple) -> tuple[str, int, str]:
                 for k in keys:
                     b6.setdefault(k, []).append(w_s)
 
-        # 5. Emit one feature row per target job at this tick
-        T_dt = datetime.fromtimestamp(T)
+        # 5. Emit one feature row per target job at this tick (naive UTC round-trip)
+        T_dt = datetime.fromtimestamp(T, tz=timezone.utc).replace(tzinfo=None)
         T_str = T_dt.strftime("%Y-%m-%d %H:%M:%S")
         hod = T_dt.hour + T_dt.minute / 60.0
         dow = T_dt.weekday()

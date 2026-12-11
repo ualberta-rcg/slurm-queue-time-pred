@@ -91,7 +91,9 @@ def test_sweep_line_replay_preserves_instant_starts_censored_and_no_pii(tmp_path
 
     out_files = sorted(glob.glob(os.path.join(tmp_path, "vulcan", "replay", "*.csv.gz")))
     assert len(out_files) == 1
+    assert os.path.basename(out_files[0]) == "replay_vulcan_2026-07.csv.gz"
     df = pd.read_csv(out_files[0])
+    assert df["poll_time"].str.startswith("2026-07-").all()
 
     # Instant starts preserved (wait == 0)
     assert (df["poll_wait_sec"] == 0.0).any()

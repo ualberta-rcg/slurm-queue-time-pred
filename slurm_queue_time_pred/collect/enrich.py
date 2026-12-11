@@ -102,7 +102,9 @@ def _fetch_cluster_table(start: datetime, end: datetime) -> pd.DataFrame:
             hourly[f"{col}_delta_1h"] = np.nan
             hourly[f"{col}_delta_6h"] = np.nan
 
-    return hourly.dropna(how="all").reset_index().rename(columns={"index": "_ts"})
+    return hourly.dropna(how="all").reset_index().rename(columns={"index": "_ts"}).assign(
+        _ts=lambda d: d["_ts"].astype("datetime64[s]")
+    )
 
 
 def _fetch_account_frames(start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
@@ -134,10 +136,13 @@ def _join_account_wide(df: pd.DataFrame, ts_col: pd.Series, wide: pd.DataFrame, 
     out = np.full(len(df), np.nan, dtype=float)
     if wide.empty or "account_id" not in df.columns:
         return out
-    w_ts = wide.index.asi8  # int64 ns
-    row_ts = pd.to_datetime(ts_col).astype("int64").to_numpy()
+    w_ts = wide.index.astype("datetime64[s]").astype("int64").to_numpy()
+    ts_dt = pd.to_datetime(ts_col, errors="coerce")
+    valid_dt = ts_dt.notna().to_numpy()
+    row_ts = np.zeros(len(df), dtype=np.int64)
+    row_ts[valid_dt] = ts_dt[valid_dt].astype("datetime64[s]").astype("int64").to_numpy()
     pos = np.searchsorted(w_ts, row_ts, side="right") - 1
-    valid_t = (pos >= 0) & ((row_ts - w_ts[np.maximum(pos, 0)]) <= int(12 * 3600 * 1e9))
+    valid_t = valid_dt & (pos >= 0) & ((row_ts - w_ts[np.maximum(pos, 0)]) <= 12 * 3600)
 
     col_to_idx = {int(c): j for j, c in enumerate(wide.columns)}
     mat = wide.to_numpy(dtype=float)
@@ -179,7 +184,7 @@ def enrich_replay() -> str:
 
     for f in files:
         df = pd.read_csv(f, low_memory=False)
-        df["_ts"] = pd.to_datetime(df["poll_time"], errors="coerce")
+        df["_ts"] = pd.to_datetime(df["poll_time"], errors="coerce").astype("datetime64[s]")
         df = df.sort_values("_ts", kind="mergesort").reset_index(drop=True)
 
         # Drop any old uv_ cluster/account columns before re-merging cleanly
@@ -263,7 +268,7 @@ def enrich_snapshots() -> str:
     for f in files:
         t = day_of[f]
         df = pd.read_csv(f, low_memory=False)
-        df["_ts"] = pd.Timestamp(t)
+        df["_ts"] = pd.Series(pd.Timestamp(t), index=df.index).astype("datetime64[s]")
         if not cluster_tbl.empty:
             drop_old = [c for c in cluster_tbl.columns if c != "_ts" and c in df.columns]
             if drop_old:

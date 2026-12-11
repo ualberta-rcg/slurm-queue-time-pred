@@ -140,14 +140,17 @@ def load_history() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 def _parse_ts_col(series: pd.Series) -> np.ndarray:
-    """Fast vectorized parse of Slurm ISO timestamps -> int64 Unix seconds (-1 if invalid)."""
+    """Fast vectorized parse of Slurm ISO timestamps -> int64 Unix seconds (-1 if invalid).
+
+    Explicitly casts to `datetime64[s]` so pandas 2.x (ns) and pandas 3.x (us)
+    produce identical Unix seconds.
+    """
     cleaned = series.replace({"": None, "Unknown": None, "N/A": None, "None": None, "INVALID": None})
     dt = pd.to_datetime(cleaned, format="mixed", errors="coerce")
-    ns = dt.astype("int64").to_numpy()
-    # NaT becomes min int64 (-9223372036854775808)
     valid = dt.notna().to_numpy()
     sec = np.full(len(series), -1, dtype=np.int64)
-    sec[valid] = ns[valid] // 10**9
+    if valid.any():
+        sec[valid] = dt[valid].astype("datetime64[s]").astype("int64").to_numpy()
     return sec
 
 

@@ -612,9 +612,15 @@ def compute_augmented_features(
 
     elig_g = p_ord["elig_gpus"].to_numpy(dtype=float) if "elig_gpus" in p_ord else np.zeros(n_ord)
     elig_c = p_ord["elig_cpus"].to_numpy(dtype=float) if "elig_cpus" in p_ord else np.ones(n_ord)
-    pool_q["q_compat_gpus_per_elig_gpu"] = np.where(elig_g > 0, pool_q["q_compat_gpus_above"] / elig_g, 0.0)
-    pool_q["q_compat_gpu_hours_per_elig_gpu"] = np.where(elig_g > 0, pool_q["q_compat_gpu_hours_above"] / elig_g, 0.0)
-    pool_q["q_compat_core_hours_per_elig_cpu"] = np.where(elig_c > 0, pool_q["q_compat_core_hours_above"] / elig_c, 0.0)
+    pool_q["q_compat_gpus_per_elig_gpu"] = np.divide(
+        pool_q["q_compat_gpus_above"], elig_g, out=np.zeros(n_ord), where=elig_g > 0
+    )
+    pool_q["q_compat_gpu_hours_per_elig_gpu"] = np.divide(
+        pool_q["q_compat_gpu_hours_above"], elig_g, out=np.zeros(n_ord), where=elig_g > 0
+    )
+    pool_q["q_compat_core_hours_per_elig_cpu"] = np.divide(
+        pool_q["q_compat_core_hours_above"], elig_c, out=np.zeros(n_ord), where=elig_c > 0
+    )
 
     for col, arr in pool_q.items():
         out.loc[ordered, col] = arr

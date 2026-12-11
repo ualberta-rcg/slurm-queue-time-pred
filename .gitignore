@@ -138,11 +138,13 @@ data/*/*
 slurm_queue_time_pred/start_time_estimation/*/
 results/previous_days_results/*
 !results/previous_days_results/*/
-# --- Vulcan MVP additions ---
-# anonymization salt (never publish)
+# --- Fork / site runtime additions ---
+# anonymization salt & local site configuration (never publish)
 *.salt
-# working data (history cache, live captures); curated snapshots may be
-# exported into data/vulcan/ explicitly once reviewed for PII
-data/vulcan/history.csv
-data/vulcan/live/
-data/vulcan/live_raw/
+*.env
+site.env
+CLAUDE.local.md
+logs/
+# cluster data stays on cluster storage (never publish raw or reconstructed site data)
+data/vulcan/
+data/sqtp/

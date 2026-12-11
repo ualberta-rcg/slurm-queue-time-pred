@@ -1,9 +1,16 @@
-"""Thin Thanos/Prometheus query layer for Vulcan cluster metrics.
+"""Thin Thanos/Prometheus query layer for historical Slurm cluster metrics.
 
-Metrics arrive per-controller instance (vulcan1/2/3... mirror the same
-state); we aggregate with max() across instances for gauges. PII note:
-account-labelled metrics (slurm_account_*) are hashed by the caller before
-storage; this module never writes anything.
+CRITICAL: Federated Thanos endpoints can span multiple HPC clusters. Every
+query MUST filter by `cluster="<CLUSTER>"` (from `SLURMQP_CLUSTER` /
+`CC_CLUSTER`) so metrics from other clusters never contaminate training data.
+
+Configure via environment variable `SLURMQP_THANOS_URL` (e.g.
+`https://thanos.example.org/api/v1/query`). Metrics arrive per-controller
+instance; we aggregate with max() across instances for gauges.
+
+PII note: account-labelled metrics (`slurm_account_*`) are hashed by the caller
+before storage; this module never writes anything. Thanos is a TRAINING-TIME
+historian only — `predict_mvp.py` MUST NOT call this module.
 """
 
 from __future__ import annotations
@@ -17,30 +24,35 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-THANOS_URL = os.environ.get(
-    "SLURMQP_THANOS_URL",
-    "https://thanos-query.vulcan.alliancecan.ca/api/v1/query",
+CLUSTER = os.environ.get("SLURMQP_CLUSTER") or os.environ.get("CC_CLUSTER", "default")
+THANOS_URL = os.environ.get("SLURMQP_THANOS_URL", "").strip()
+THANOS_RANGE_URL = (
+    THANOS_URL.rsplit("/", 1)[0] + "/query_range" if THANOS_URL else ""
 )
-THANOS_RANGE_URL = THANOS_URL.rsplit("/", 1)[0] + "/query_range"
 
-# Cluster-level gauges used as model features (measured context).
+# Cluster-level gauges with direct user-visible serving equivalents.
 CLUSTER_METRICS = [
     "slurm_cpus_alloc", "slurm_cpus_idle", "slurm_cpus_total",
     "slurm_gpus_alloc", "slurm_gpus_idle", "slurm_gpus_total",
     "slurm_nodes_alloc", "slurm_nodes_mix", "slurm_nodes_idle",
     "slurm_nodes_drain", "slurm_nodes_down",
     "slurm_queue_pending", "slurm_queue_running",
-    "slurm_scheduler_cycle_per_minute",
-    # NOTE: slurm_scheduler_queue_size and backfill_last_queue_length are
-    # dead on Vulcan (always 0 in the audit) — excluded.
 ]
 
 # Per-account fairshare gauges (carry `account` label; caller hashes).
-ACCOUNT_METRICS = ["slurm_account_levelfs", "slurm_account_normusage"]
+ACCOUNT_METRICS = [
+    "slurm_account_levelfs",
+    "slurm_account_normshares",
+    "slurm_account_normusage",
+]
 
 
-def _get(params: dict, range_query: bool = False, timeout: float = 25.0) -> dict:
+def _get(params: dict, range_query: bool = False, timeout: float = 30.0) -> dict:
     base = THANOS_RANGE_URL if range_query else THANOS_URL
+    if not base:
+        raise RuntimeError(
+            "SLURMQP_THANOS_URL is not set; export it to enable Thanos enrichment."
+        )
     url = base + "?" + urllib.parse.urlencode(params)
     for attempt in range(3):
         try:
@@ -53,16 +65,21 @@ def _get(params: dict, range_query: bool = False, timeout: float = 25.0) -> dict
     raise RuntimeError("unreachable")
 
 
-def _selector(metric: str, labels: dict) -> str:
-    if not labels:
-        return metric
-    inner = ",".join(f'{k}="{v}"' for k, v in labels.items())
+def _selector(metric: str, labels: dict, cluster: str | None = None) -> str:
+    merged = {"cluster": cluster or CLUSTER}
+    merged.update(labels)
+    inner = ",".join(f'{k}="{v}"' for k, v in merged.items())
     return f"{metric}{{{inner}}}"
 
 
-def instant(metric: str, at: datetime | None = None, **labels) -> float | None:
-    """Instant value of a gauge, max() across mirrored instances."""
-    params = {"query": f"max({_selector(metric, labels)})"}
+def instant(
+    metric: str,
+    at: datetime | None = None,
+    cluster: str | None = None,
+    **labels,
+) -> float | None:
+    """Instant value of a gauge on CLUSTER, max() across mirrored instances."""
+    params: dict = {"query": f"max({_selector(metric, labels, cluster=cluster)})"}
     if at is not None:
         params["time"] = int(at.timestamp())
     data = _get(params)
@@ -70,18 +87,29 @@ def instant(metric: str, at: datetime | None = None, **labels) -> float | None:
     return float(result[0]["value"][1]) if result else None
 
 
-def query_range(metric: str, start: datetime, end: datetime,
-                step: str = "1h", **labels) -> pd.Series:
-    """Hourly series of a gauge, max() across instances; empty if no data."""
-    data = _get({
-        "query": f"max({_selector(metric, labels)})",
-        "start": int(start.timestamp()),
-        "end": int(end.timestamp()),
-        "step": step,
-    }, range_query=True)
+def query_range(
+    metric: str,
+    start: datetime,
+    end: datetime,
+    step: str = "1h",
+    cluster: str | None = None,
+    timeout: float = 60.0,
+    **labels,
+) -> pd.Series:
+    """Hourly series of a gauge on CLUSTER, max() across instances."""
+    data = _get(
+        {
+            "query": f"max({_selector(metric, labels, cluster=cluster)})",
+            "start": int(start.timestamp()),
+            "end": int(end.timestamp()),
+            "step": step,
+        },
+        range_query=True,
+        timeout=timeout,
+    )
     result = data.get("data", {}).get("result", [])
     vals = None
-    for entry in result:  # matrix entries normally; be tolerant
+    for entry in result:
         if "values" in entry:
             vals = entry["values"]
             break
@@ -91,69 +119,67 @@ def query_range(metric: str, start: datetime, end: datetime,
     if not vals:
         return pd.Series(dtype=float)
     idx = pd.to_datetime([v[0] for v in vals], unit="s")
-    return pd.Series([float(v[1]) for v in vals], index=idx)
+    return pd.Series([float(v[1]) for v in vals], index=idx).sort_index()
 
 
-def series_at(metric: str, times: list[datetime], **labels) -> list[float | None]:
-    """Value of a gauge at each of the given times (nearest <= 2h before)."""
-    if not times:
-        return []
-    start = min(times) - timedelta(hours=2)
-    end = max(times) + timedelta(hours=1)
-    s = query_range(metric, start, end, step="1h", **labels)
-    if s.empty:
-        return [None] * len(times)
-    out = []
-    for t in times:
-        eligible = s[s.index <= pd.Timestamp(t)]
-        recent = eligible[eligible.index >= pd.Timestamp(t) - timedelta(hours=2)]
-        out.append(float(recent.iloc[-1]) if len(recent) else None)
-    return out
+def query_range_raw(
+    metric: str,
+    start: datetime,
+    end: datetime,
+    step: str = "6h",
+    label_key: str = "account",
+    cluster: str | None = None,
+    timeout: float = 120.0,
+) -> pd.DataFrame:
+    """All labelled series of a metric on CLUSTER, max() across controller instances.
 
-
-def query_range_raw(metric: str, start: datetime, end: datetime,
-                    step: str = "1h", label_key: str = "account",
-                    timeout: float = 120.0) -> pd.DataFrame:
-    """All labelled series of a metric, max() across mirrored instances.
-
-    Returns a DataFrame indexed by timestamp with one column per label
-    value (e.g. per account). Raw label values — caller must hash before
-    persisting anything.
+    Returns a DataFrame indexed by timestamp with one column per label value.
+    Raw label values — caller MUST hash before persisting anything.
     """
-    data = _get({
-        "query": metric,
-        "start": int(start.timestamp()),
-        "end": int(end.timestamp()),
-        "step": step,
-    }, range_query=True, timeout=timeout)
+    sel = _selector(metric, {}, cluster=cluster)
+    data = _get(
+        {
+            "query": f"max by ({label_key}) ({sel})",
+            "start": int(start.timestamp()),
+            "end": int(end.timestamp()),
+            "step": step,
+        },
+        range_query=True,
+        timeout=timeout,
+    )
     result = data.get("data", {}).get("result", [])
     if not result:
         return pd.DataFrame()
-    frames = {}
+    frames: dict[str, pd.Series] = {}
     for series in result:
         label = series["metric"].get(label_key)
         if label is None:
             continue
-        idx = pd.to_datetime([v[0] for v in series["values"]], unit="s")
-        s = pd.Series([float(v[1]) for v in series["values"]], index=idx)
-        # max across mirrored controller instances
-        frames[label] = pd.concat([frames[label], s]).groupby(level=0).max() \
-            if label in frames else s
+        vals = series.get("values") or ([series["value"]] if "value" in series else [])
+        if not vals:
+            continue
+        idx = pd.to_datetime([v[0] for v in vals], unit="s")
+        s = pd.Series([float(v[1]) for v in vals], index=idx)
+        frames[label] = (
+            pd.concat([frames[label], s]).groupby(level=0).max()
+            if label in frames
+            else s
+        )
     if not frames:
         return pd.DataFrame()
-    wide = pd.DataFrame(frames)
+    wide = pd.DataFrame(frames).sort_index()
     wide.index = wide.index.floor("h")
     return wide.groupby(level=0).max()
 
 
-def audit(offsets_days=(1, 7, 30, 90, 180)) -> pd.DataFrame:
-    """Data-presence/sanity audit across metrics and lookbacks."""
+def audit(offsets_days=(1, 7, 30, 90, 180), cluster: str | None = None) -> pd.DataFrame:
+    """Data-presence/sanity audit across metrics and lookbacks on CLUSTER."""
     rows = []
     now = datetime.now()
     for metric in CLUSTER_METRICS + ACCOUNT_METRICS:
         row: dict = {"metric": metric}
         for d in offsets_days:
-            row[f"d{d}"] = instant(metric, at=now - timedelta(days=d))
-        row["now"] = instant(metric)
+            row[f"d{d}"] = instant(metric, at=now - timedelta(days=d), cluster=cluster)
+        row["now"] = instant(metric, cluster=cluster)
         rows.append(row)
     return pd.DataFrame(rows).set_index("metric")

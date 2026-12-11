@@ -1,30 +1,55 @@
 #!/bin/bash
 #SBATCH --job-name=sqtp-weekly
-#SBATCH --account=aip-rahimk
 #SBATCH --time=03:00:00
-#SBATCH --mem=16G
+#SBATCH --mem=32G
 #SBATCH --cpus-per-task=4
-#SBATCH --output=/project/aip-rahimk/cluv_working/data/sqtp/logs/weekly_%j.out
+#SBATCH --output=logs/weekly_%j.out
 
-# Weekly self-resubmitting pipeline: incremental collect -> enrich ->
-# tests -> retrain (incl. live-labeled rows + ablation). Models land in
-# models/vulcan/<date>/. Stop with: scancel -n sqtp-weekly
+# Weekly self-resubmitting training pipeline:
+#   pytest -> incremental pull-history -> build-replay -> optional enrich-replay
+#   -> multi-day label-live -> update-rolling-waits -> train_mvp
+# Submit with: sbatch --account="$SLURMQP_ACCOUNT" jobs/train-weekly.sbatch
+# Stop cleanly: scancel -u "$USER" -n sqtp-weekly
 
 set -euo pipefail
-mkdir -p /project/aip-rahimk/cluv_working/data/sqtp/logs
+ENV_FILE="${SLURMQP_ENV_FILE:-$HOME/.config/slurm-queue-time-pred/site.env}"
+[ -f "$ENV_FILE" ] && source "$ENV_FILE"
+
+REPO_DIR="${SLURMQP_REPO_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
+DATA_DIR="${SLURMQP_DATA_DIR:-$REPO_DIR/data/sqtp}"
+ACCT="${SLURMQP_ACCOUNT:-${SLURM_JOB_ACCOUNT:-}}"
+LOG_DIR="$DATA_DIR/logs"
+mkdir -p "$LOG_DIR"
+
+CANCELLED=0
+trap 'CANCELLED=1; exit 143' TERM INT
+reschedule() {
+    if [ "$CANCELLED" -eq 0 ]; then
+        if ! squeue -u "$USER" -n "${SLURM_JOB_NAME:-sqtp-weekly}" -t PD -h | grep -q .; then
+            sbatch ${ACCT:+--account="$ACCT"} \
+                --output="$LOG_DIR/weekly_%j.out" \
+                --begin=now+7days "$REPO_DIR/jobs/train-weekly.sbatch" \
+                || echo "[warn] reschedule failed"
+        fi
+    fi
+}
+trap reschedule EXIT
+
 module --force purge
 module load StdEnv/2023 python/3.12.4
-source "$SCRATCH/venvs/sqtp/bin/activate"
+source "${SLURMQP_VENV:-$SCRATCH/venvs/sqtp}/bin/activate"
 
-export SLURMQP_DATA_DIR=/project/aip-rahimk/cluv_working/data/sqtp
-export SLURMQP_CLUSTER=vulcan
-cd /project/aip-rahimk/cluv_working/repos/slurm-queue-time-pred
+export SLURMQP_DATA_DIR="$DATA_DIR"
+export SLURMQP_CLUSTER="${SLURMQP_CLUSTER:-${CC_CLUSTER:-default}}"
+cd "$REPO_DIR"
 
-python -m slurm_queue_time_pred.collect.cli pull-history --months 6 || true
-python -m slurm_queue_time_pred.collect.cli build-snapshots --ordering fifo
-python -m slurm_queue_time_pred.collect.cli enrich || echo "enrich skipped"
-python -m slurm_queue_time_pred.collect.cli label-live --min-age-days 1 || true
-python -m pytest tests/ -q
-python -m slurm_queue_time_pred.train_mvp
-
-sbatch --begin=now+7days jobs/train-weekly.sbatch
+python -m pytest tests/ -v
+python -m slurm_queue_time_pred.collect.cli pull-history --months 6 || echo "[warn] pull-history skipped"
+python -m slurm_queue_time_pred.collect.cli build-replay --ordering priority --workers 4
+if [ -n "${SLURMQP_THANOS_URL:-}" ]; then
+    python -m slurm_queue_time_pred.collect.cli enrich-replay || echo "[warn] enrich-replay skipped"
+fi
+python -m slurm_queue_time_pred.collect.cli label-live --min-age-hours 2 --max-age-days 7 --max-chunks 30 || true
+python -m slurm_queue_time_pred.collect.cli update-rolling-waits || true
+python -m slurm_queue_time_pred.train_mvp --threads 4 --with-mlp
+echo "weekly pipeline done"

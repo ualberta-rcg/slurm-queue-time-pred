@@ -1,14 +1,17 @@
-"""Join measured Thanos history onto the reconstructed snapshots.
+"""Join Vulcan-only measured Thanos history onto replay/snapshot CSVs.
 
-Adds, per snapshot time T:
-- measured_<metric> cluster context columns (real queue depth, utilization,
-  node states — vs our reconstructed r_* estimates)
-- fairshare columns (levelfs / normusage for each job's account at T),
-  written into the original sshare_* column names where the schema has them,
-  else as measured_levelfs / measured_normusage.
+Fixes over v1:
+- All Thanos queries strictly filtered by `cluster="vulcan"` (via thanos.py) —
+  zero cross-cluster Narval/Beluga contamination.
+- Fixed delta window: `[t - h - 0.75h, t - h + 0.25h]` so `*_delta_1h` is NO
+  LONGER identically 0.0!
+- Adds `slurm_account_normshares` and `uv_account_log_levelfs` (1-to-1 parity
+  with live `sshare -l` in user_view.py).
+- Adds vectorized `enrich_replay()` using `pd.merge_asof` for arbitrary
+  submission-time / mid-wait timestamps across monthly gzipped replay files.
 
-Account labels are hashed to account_id BEFORE persisting — plaintext
-account names never touch disk here.
+Account labels are hashed to `account_id` in memory BEFORE persisting —
+plaintext account names never touch disk.
 """
 
 from __future__ import annotations
@@ -29,18 +32,8 @@ from slurm_queue_time_pred.collect.thanos import (
     query_range_raw,
 )
 
-CLUSTER = os.environ.get("SLURMQP_CLUSTER", "vulcan")
+CLUSTER = os.environ.get("SLURMQP_CLUSTER") or os.environ.get("CC_CLUSTER", "default")
 
-
-def data_dir() -> str:
-    return os.environ.get(
-        "SLURMQP_DATA_DIR", "/project/aip-rahimk/cluv_working/data/sqtp"
-    )
-
-
-# Thanos metric -> user-visible feature name (parity with collect/user_view.py).
-# Architecture rule: every training feature must be computable at serve time
-# from user-visible commands; Thanos only backfills history for these names.
 UV_RENAME = {
     "slurm_cpus_alloc": "uv_cpus_alloc",
     "slurm_cpus_idle": "uv_cpus_idle",
@@ -56,13 +49,197 @@ UV_RENAME = {
     "slurm_queue_pending": "uv_queue_pending",
     "slurm_queue_running": "uv_queue_running",
     "slurm_account_levelfs": "uv_account_levelfs",
+    "slurm_account_normshares": "uv_account_normshares",
     "slurm_account_normusage": "uv_account_normusage",
 }
-# dropped on purpose: no user-visible serve-time equivalent
-# (slurm_scheduler_cycle_per_minute, backfill stats, queue churn counters)
+
+DELTA_METRICS = (
+    "uv_queue_pending",
+    "uv_queue_running",
+    "uv_gpus_idle",
+    "uv_cpus_idle",
+)
+
+
+def data_dir() -> str:
+    return os.environ.get("SLURMQP_DATA_DIR", os.path.join(".", "data", "sqtp"))
+
+
+def _fetch_cluster_table(start: datetime, end: datetime) -> pd.DataFrame:
+    """Fetch hourly Vulcan-only cluster metrics + properly lagged 1h/6h deltas."""
+    series_dict: dict[str, pd.Series] = {}
+    for metric in CLUSTER_METRICS:
+        if metric not in UV_RENAME:
+            continue
+        uv_name = UV_RENAME[metric]
+        s = query_range(metric, start - timedelta(hours=8), end + timedelta(hours=1), step="1h")
+        print(f"[enrich] {metric} ({CLUSTER}): {len(s)} pts")
+        if len(s):
+            s = s[~s.index.duplicated(keep="last")]
+            series_dict[uv_name] = s
+
+    if not series_dict:
+        return pd.DataFrame()
+
+    tbl = pd.DataFrame(series_dict).sort_index()
+    # Derived utilizations (parity with user_view.cluster_state)
+    if "uv_cpus_alloc" in tbl and "uv_cpus_total" in tbl:
+        tbl["uv_cpu_util"] = tbl["uv_cpus_alloc"] / tbl["uv_cpus_total"].replace(0, np.nan)
+    if "uv_gpus_alloc" in tbl and "uv_gpus_total" in tbl:
+        tbl["uv_gpu_util"] = tbl["uv_gpus_alloc"] / tbl["uv_gpus_total"].replace(0, np.nan)
+    # Historical proxy for uv_gpus_usable: NaN (trees learn live uv_gpus_usable cleanly;
+    # uv_gpus_idle is already present as its own feature)
+    tbl["uv_gpus_usable"] = np.nan
+
+    # Properly lagged 1h and 6h deltas (on regular 1h index, shift(1) / shift(6)
+    # using reindexed hourly grid so missing hours become NaN instead of 0.0!)
+    hourly = tbl.reindex(pd.date_range(tbl.index.min().floor("h"), tbl.index.max().ceil("h"), freq="1h"))
+    for col in DELTA_METRICS:
+        if col in hourly.columns:
+            hourly[f"{col}_delta_1h"] = hourly[col] - hourly[col].shift(1)
+            hourly[f"{col}_delta_6h"] = hourly[col] - hourly[col].shift(6)
+        else:
+            hourly[f"{col}_delta_1h"] = np.nan
+            hourly[f"{col}_delta_6h"] = np.nan
+
+    return hourly.dropna(how="all").reset_index().rename(columns={"index": "_ts"})
+
+
+def _fetch_account_frames(start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
+    """Fetch 6-hourly Vulcan-only per-account fairshare frames, hashed immediately."""
+    anon = Anonymizer()
+    acct_frames: dict[str, pd.DataFrame] = {}
+    for metric in ACCOUNT_METRICS:
+        uv_name = UV_RENAME[metric]
+        wide = query_range_raw(
+            metric,
+            start - timedelta(hours=12),
+            end + timedelta(hours=1),
+            step="6h",
+            label_key="account",
+        )
+        print(f"[enrich] {metric} ({CLUSTER}): {wide.shape[0]} times x {wide.shape[1]} accounts")
+        if wide.empty:
+            continue
+        hashed_cols = {a: anon.account_id_int(a) for a in wide.columns}
+        # Deduplicate if two names ever hash-collide (keep max)
+        wide_h = wide.rename(columns=hashed_cols)
+        wide_h = wide_h.T.groupby(level=0).max().T.sort_index()
+        acct_frames[uv_name] = wide_h
+    return acct_frames
+
+
+def _join_account_wide(df: pd.DataFrame, ts_col: pd.Series, wide: pd.DataFrame, col_name: str) -> np.ndarray:
+    """Vectorized as-of join of wide (time x account_id) fairshare frame onto arbitrary timestamps."""
+    out = np.full(len(df), np.nan, dtype=float)
+    if wide.empty or "account_id" not in df.columns:
+        return out
+    w_ts = wide.index.asi8  # int64 ns
+    row_ts = pd.to_datetime(ts_col).astype("int64").to_numpy()
+    pos = np.searchsorted(w_ts, row_ts, side="right") - 1
+    valid_t = (pos >= 0) & ((row_ts - w_ts[np.maximum(pos, 0)]) <= int(12 * 3600 * 1e9))
+
+    col_to_idx = {int(c): j for j, c in enumerate(wide.columns)}
+    mat = wide.to_numpy(dtype=float)
+    aids = pd.to_numeric(df["account_id"], errors="coerce").to_numpy()
+    for i in np.where(valid_t)[0]:
+        aid = aids[i]
+        if np.isnan(aid):
+            continue
+        j = col_to_idx.get(int(aid))
+        if j is not None:
+            out[i] = mat[pos[i], j]
+    return out
+
+
+def enrich_replay() -> str:
+    """Enrich monthly submission-time replay files (`replay/*.csv.gz`) with Vulcan Thanos history."""
+    src = os.path.join(data_dir(), CLUSTER, "replay")
+    dst = os.path.join(data_dir(), CLUSTER, "replay_enriched")
+    os.makedirs(dst, exist_ok=True)
+    files = sorted(glob.glob(os.path.join(src, "*.csv.gz")))
+    if not files:
+        raise SystemExit(f"no replay files in {src} — run build-replay first")
+
+    # Find global time span across replay files
+    min_ts, max_ts = None, None
+    for f in files:
+        ts_s = pd.to_datetime(pd.read_csv(f, usecols=["poll_time"])["poll_time"], errors="coerce").dropna()
+        if len(ts_s):
+            lo, hi = ts_s.min().to_pydatetime(), ts_s.max().to_pydatetime()
+            min_ts = lo if min_ts is None or lo < min_ts else min_ts
+            max_ts = hi if max_ts is None or hi > max_ts else max_ts
+
+    if min_ts is None or max_ts is None:
+        raise SystemExit("replay files contain no valid poll_time")
+
+    print(f"[enrich-replay] {len(files)} files, {min_ts:%Y-%m-%d} .. {max_ts:%Y-%m-%d}")
+    cluster_tbl = _fetch_cluster_table(min_ts, max_ts)
+    acct_frames = _fetch_account_frames(min_ts, max_ts)
+
+    for f in files:
+        df = pd.read_csv(f, low_memory=False)
+        df["_ts"] = pd.to_datetime(df["poll_time"], errors="coerce")
+        df = df.sort_values("_ts", kind="mergesort").reset_index(drop=True)
+
+        # Drop any old uv_ cluster/account columns before re-merging cleanly
+        drop_old = [c for c in cluster_tbl.columns if c != "_ts" and c in df.columns]
+        if drop_old:
+            df = df.drop(columns=drop_old)
+
+        if not cluster_tbl.empty:
+            df = pd.merge_asof(
+                df,
+                cluster_tbl.sort_values("_ts"),
+                on="_ts",
+                direction="backward",
+                tolerance=pd.Timedelta(hours=2),
+            )
+
+        for uv_name, wide in acct_frames.items():
+            vals = _join_account_wide(df, df["_ts"], wide, uv_name)
+            if uv_name == "uv_account_levelfs":
+                vals = np.where(np.isinf(vals), 1e4, vals)
+                df[uv_name] = vals
+                df["uv_account_log_levelfs"] = np.where(
+                    np.isfinite(vals),
+                    np.log10(np.clip(vals, 1e-4, 1e4)),
+                    np.nan,
+                )
+            else:
+                df[uv_name] = vals
+
+        # Update user_usage_share using measured uv_cpus_alloc
+        if "uv_user_used_cores" in df.columns and "uv_cpus_alloc" in df.columns:
+            df["uv_user_usage_share"] = df["uv_user_used_cores"] / df["uv_cpus_alloc"].clip(lower=1.0)
+
+        # Cyclical calendar features from actual poll_time (not fixed 12:00!)
+        hod = df["_ts"].dt.hour + df["_ts"].dt.minute / 60.0
+        dow = df["_ts"].dt.weekday
+        df["uv_hour_sin"] = np.sin(2 * np.pi * hod / 24.0)
+        df["uv_hour_cos"] = np.cos(2 * np.pi * hod / 24.0)
+        df["uv_dow_sin"] = np.sin(2 * np.pi * dow / 7.0)
+        df["uv_dow_cos"] = np.cos(2 * np.pi * dow / 7.0)
+
+        # Ensure live-only fairshare columns exist as NaN for schema consistency
+        for col in ("uv_account_scaled_levelfs", "uv_account_percent_use", "uv_user_fairshare"):
+            if col not in df.columns:
+                df[col] = np.nan
+
+        df = df.drop(columns=["_ts"])
+        out_path = os.path.join(dst, os.path.basename(f))
+        tmp_path = out_path + ".tmp.gz"
+        df.to_csv(tmp_path, index=False, compression="gzip")
+        os.replace(tmp_path, out_path)
+        cov = df["uv_queue_pending"].notna().mean() if "uv_queue_pending" in df else 0.0
+        print(f"[enrich-replay] {os.path.basename(f)}: {len(df)} rows, thanos cov {cov:.1%}")
+
+    print(f"[enrich-replay] done -> {dst}")
+    return dst
 
 
 def enrich_snapshots() -> str:
+    """Back-compat: enrich daily snapshots using the fixed Vulcan-only cluster & delta logic."""
     src = os.path.join(data_dir(), CLUSTER, "snapshots")
     dst = os.path.join(data_dir(), CLUSTER, "snapshots_enriched")
     os.makedirs(dst, exist_ok=True)
@@ -79,105 +256,42 @@ def enrich_snapshots() -> str:
         times.append(t)
         day_of[f] = t
 
-    start, end = min(times) - timedelta(hours=2), max(times) + timedelta(hours=1)
-    print(f"[enrich] {len(files)} snapshots, {start:%Y-%m-%d} .. {end:%Y-%m-%d}")
+    cluster_tbl = _fetch_cluster_table(min(times), max(times))
+    acct_frames = _fetch_account_frames(min(times), max(times))
 
-    # --- cluster-level measured context (uv_* names) -----------------------
-    cluster_vals: dict[str, dict[datetime, float | None]] = {}
-    deltas: dict[str, pd.Series] = {}
-    for metric in CLUSTER_METRICS:
-        if metric not in UV_RENAME:
-            continue
-        s = query_range(metric, start, end, step="1h")
-        print(f"[enrich] {metric}: {len(s)} points")
-        per_t = {}
-        for t in times:
-            eligible = s[(s.index <= pd.Timestamp(t))
-                         & (s.index >= pd.Timestamp(t) - timedelta(hours=2))]
-            per_t[t] = float(eligible.iloc[-1]) if len(eligible) else None
-        cluster_vals[UV_RENAME[metric]] = per_t
-        if metric in ("slurm_queue_pending", "slurm_queue_running",
-                      "slurm_gpus_idle", "slurm_cpus_idle"):
-            deltas[UV_RENAME[metric]] = s
-
-    # --- per-account fairshare (hashed immediately) ------------------------
-    anon = Anonymizer()
-    acct_frames = {}
-    for metric in ACCOUNT_METRICS:
-        # fairshare drifts slowly; 6-hourly step keeps the response small
-        wide = query_range_raw(metric, start, end, step="6h", label_key="account")
-        print(f"[enrich] {metric}: {wide.shape[0]} times x {wide.shape[1]} accounts")
-        acct_frames[UV_RENAME[metric]] = wide.rename(
-            columns={a: anon.account_id_int(a) for a in wide.columns}
-        )
-
-    # --- per-user usage history (hashed before anything else) --------------
-    user_frames = {}
-    for metric, uv_name in (
-        ("slurm_job:used_core:sum_user_account", "uv_user_used_cores"),
-        ("slurm_job:used_gpu:sum_user_account", "uv_user_used_gpus"),
-        ("slurm_job:allocated_memory:sum_user_account", "uv_user_used_mem"),
-    ):
-        wide = query_range_raw(metric, start, end, step="6h", label_key="user")
-        print(f"[enrich] {metric}: {wide.shape[0]} times x {wide.shape[1]} users")
-        user_frames[uv_name] = wide.rename(
-            columns={u: anon.user_id_int(u) for u in wide.columns}
-        )
-
-    # --- join and write -----------------------------------------------------
     n_ok = 0
     for f in files:
         t = day_of[f]
         df = pd.read_csv(f, low_memory=False)
-        for uv_name, per_t in cluster_vals.items():
-            df[uv_name] = per_t.get(t)
+        df["_ts"] = pd.Timestamp(t)
+        if not cluster_tbl.empty:
+            drop_old = [c for c in cluster_tbl.columns if c != "_ts" and c in df.columns]
+            if drop_old:
+                df = df.drop(columns=drop_old)
+            df = pd.merge_asof(
+                df, cluster_tbl.sort_values("_ts"), on="_ts",
+                direction="backward", tolerance=pd.Timedelta(hours=2),
+            )
         for uv_name, wide in acct_frames.items():
-            eligible = wide[(wide.index <= pd.Timestamp(t))
-                            & (wide.index >= pd.Timestamp(t) - timedelta(hours=6))]
-            if not len(eligible):
-                df[uv_name] = np.nan
-            else:
-                row = eligible.iloc[-1]
-                df[uv_name] = df["account_id"].map(
-                    lambda aid: row.get(aid, np.nan)
+            vals = _join_account_wide(df, df["_ts"], wide, uv_name)
+            if uv_name == "uv_account_levelfs":
+                vals = np.where(np.isinf(vals), 1e4, vals)
+                df[uv_name] = vals
+                df["uv_account_log_levelfs"] = np.where(
+                    np.isfinite(vals), np.log10(np.clip(vals, 1e-4, 1e4)), np.nan
                 )
-        # submitter's own usage at T (hashed user join)
-        for uv_name, wide in user_frames.items():
-            eligible = wide[(wide.index <= pd.Timestamp(t))
-                            & (wide.index >= pd.Timestamp(t) - timedelta(hours=6))]
-            if not len(eligible) or "user_id" not in df.columns:
-                df[uv_name] = np.nan
             else:
-                row = eligible.iloc[-1]
-                df[uv_name] = df["user_id"].map(
-                    lambda uid: row.get(uid, np.nan)
-                )
-        # fairshare ingredient: user's usage share of the cluster's busy CPUs
-        # at T (same normalization live: uv_user_used_cores / uv_cpus_alloc)
-        if "uv_user_used_cores" in df and "uv_cpus_alloc" in df:
-            df["uv_user_usage_share"] = df["uv_user_used_cores"] / df["uv_cpus_alloc"]
-        else:
-            df["uv_user_usage_share"] = np.nan
-        # trend deltas (user-visible concept: change over the last N hours)
-        for uv_name, s in deltas.items():
-            cur = df[uv_name].iloc[0] if uv_name in df else None
-            for label, hours in (("1h", 1), ("6h", 6)):
-                past = s[(s.index >= pd.Timestamp(t) - timedelta(hours=hours + 1))
-                         & (s.index <= pd.Timestamp(t) - timedelta(hours=hours - 1))]
-                if len(past) and cur is not None and not pd.isna(cur):
-                    df[f"{uv_name}_delta_{label}"] = float(cur) - float(past.iloc[-1])
-                else:
-                    df[f"{uv_name}_delta_{label}"] = np.nan
-        # cyclical time features (same as user_view.time_features at serve)
+                df[uv_name] = vals
         hod = t.hour + t.minute / 60.0
         dow = t.weekday()
         df["uv_hour_sin"] = np.sin(2 * np.pi * hod / 24.0)
         df["uv_hour_cos"] = np.cos(2 * np.pi * hod / 24.0)
         df["uv_dow_sin"] = np.sin(2 * np.pi * dow / 7.0)
         df["uv_dow_cos"] = np.cos(2 * np.pi * dow / 7.0)
+        df = df.drop(columns=["_ts"])
         if "uv_queue_pending" in df and df["uv_queue_pending"].notna().any():
             n_ok += 1
         df.to_csv(os.path.join(dst, os.path.basename(f)), index=False)
 
-    print(f"[enrich] {n_ok}/{len(files)} snapshots have uv_* context -> {dst}")
+    print(f"[enrich] {n_ok}/{len(files)} snapshots have Vulcan uv_* context -> {dst}")
     return dst

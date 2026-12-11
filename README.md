@@ -1,67 +1,127 @@
-# SLURM WAIT TIME PREDICTION
+# Slurm Queue Wait-Time Prediction
 
-## Purpose
+> **Fork attribution:** This repository (`ualberta-rcg/slurm-queue-time-pred`) is a fork of [**`mila-iqia/slurm-queue-time-pred`**](https://github.com/mila-iqia/slurm-queue-time-pred), originally created during Bianca Popa's 2022–2023 internship at Mila under the guidance of Guillaume Alain, in collaboration with Pier-Luc St-Onge (Calcul Québec), James Desjardins, and Tyler Collins (SHARCNET) under the Digital Research Alliance of Canada (DRAC). All original research documentation (`docs/`), baseline PyTorch MLP code (`wait_time_prediction/`), and 2021 Cedar/Graham benchmark results belong to the upstream authors (see [Contributors & Citation](#contributors--citation) below).
 
-<div align="justify">The objective of the work is to allow a better orchestration of the jobs on the HPC SLURM system by predicting the waiting time for these jobs, i.e. the time between the moment when the user submits the job and the moment when the job starts to run, in order to improve the use of the computing clusters. Currently, SLURM provides an estimate of job start times, but the accuracy of these estimates is not considered acceptable by the DRAC. 
-<br></br>
-Deep learning, a machine learning technique, is leveraged to obtain wait time predictions. In particular, multi-layer perceptrons are used. More complex models, such as models with attention, were not used due to the limitations of the project, namely its duration and the nature of the data obtained.
-</div>
+---
 
+## Why This Fork Exists & The Path We Are Taking
 
-## Setup
+The upstream Mila project demonstrated that ML models trained on Slurm queue-state features dramatically outperform Slurm's own start-time estimator (`squeue %S` / `sbatch --test-only`). However, the original repository was a frozen 2023 offline experiment: it shipped pre-built 2021 CSVs with no live data-collection code, no inference CLI, and Python 3.7-era dependencies.
 
-<div align="justify">The code can be executed either from this directory (same path as this README.md), or by setting the <code>PYTHONPATH</code> environment variable.
-</div>
+Meanwhile, multi-cluster job-submission tools (such as `cluv`) and agentic workflows often resort to submitting identical jobs to multiple clusters simultaneously and running `scancel` on the losers. That submit-everywhere-and-cancel pattern inflates queues, distorts backfill scheduling, and skews historical accounting analysis.
 
+**Our goal** is to turn the original research prototype into a practical, **per-cluster, privacy-conscious wait-time predictor** that lets users and submission tools pick *one* cluster before submitting:
+
+1. **Per-cluster models, shared code:** HPC clusters differ sharply in partition topology, preemption, and fairshare weights. Rather than sharing one global model across clusters, each site can run the same lightweight Slurm pipeline to train and refresh its own dated model (`models/<cluster>/<YYYY-MM-DD>/`).
+2. **Submission-time replay + continuous live learning:**
+   - A 5-minute quantized sweep-line engine (`collect/reconstruct.py`) replays cached historical `sacct` allocations at submission time (preserving `wait == 0` instant starts and pending-cancelled jobs, avoiding noon-only survivorship bias) and optionally enriches historical context from a site's Prometheus/Thanos endpoint.
+   - An hourly, low-impact Slurm job (`jobs/capture-hourly.sbatch`) snapshots live queue state, performs multi-day incremental labeling (2 h – 7 d, capturing both starts and pending cancellations), and bakes local rolling wait stats (`rolling_waits.json`) without hammering `slurmdbd`.
+   - A weekly Slurm job (`jobs/train-weekly.sbatch`) automatically retrains as live-labeled outcomes accumulate.
+3. **User-visible serving & Privacy-Mode resilience:**
+   - Prediction (`predict_mvp.py`) **never depends on Thanos or admin-only access**. It uses only what a regular user can see (`sinfo`, `squeue`, `sshare` / `sshare2` fairshare math, optional local MOTD summary, and an optional single `sbatch --test-only` call).
+   - Features are explicitly split into **Tier A (Privacy-Mode safe)** — job request shape, walltime bin, `sshare2` `Scaled_LevelFS` / account fairshare, aggregate cluster state, and optional `--test-only` — and **Tier B (queue-visibility)** — nested-partition overlapping competition (`collect/topology.py`), running-job freeing schedules (`1h / 3h / 12h / 24h`), and trailing actual waits. A dedicated Tier-A fallback model is trained alongside the full model so prediction keeps working even if a cluster enables Slurm `PrivateData=jobs`.
+4. **Modern tabular modeling & honest uncertainty:**
+   - Target `log10(wait_sec + 1)` preserves instant-start jobs.
+   - **LightGBM quantile regressors** (`p10 / p50 / p90`) calibrated with **Mondrian Conformalized Quantile Regression (CQR)** (stratified by CPU vs GPU) replace wide global error bars.
+   - **Platt-calibrated threshold classifiers** (`P(wait <= 15m)`, `P(wait <= 2h)`, `P(wait <= 24h)`) incorporate censored pending-cancelled jobs as exact negative examples and give multi-cluster rankers clean probabilities.
+   - The original PyTorch MLP is retained as an opt-in baseline (`--with-mlp`).
+
+---
+
+## Privacy & Public-Repository Policy
+
+This repository is **public**. By design:
+
+- **No site data is committed to this repository.** Raw accounting caches, replay files, live snapshots, and probe logs stay exclusively on local cluster storage (`SLURMQP_DATA_DIR`, gitignored). Only code, documentation, and trained model artifacts (`models/<cluster>/<YYYY-MM-DD>/`) are committed.
+- **No usernames or PII are collected or persisted.** Collection scripts do not query `User`/`UserName` fields (`sacct`, `squeue`, `sshare -l` without `-a`). Accounts are pseudonymized via salted HMAC-SHA256 (`collect/anonymize.py`) whose salt file lives outside the repository (`~/.config/slurm-queue-time-pred/*.salt`, mode `600`). Free-text fields (`JobName`, `WorkDir`, `StdOut`, `SubmitLine`) are never collected; `Reason` is truncated to its code.
+- **No hostnames, internal URLs, or personal account names** are hardcoded in the repository. Site-specific configuration lives in a private local file (`~/.config/slurm-queue-time-pred/site.env`, see `jobs/site.env.example`).
+
+---
+
+## Quick Start (Per-Site Deployment)
+
+### 1. Environment (Python ≥ 3.11)
+
+```bash
+pip install -e ".[dev]"
 ```
-export PYTHONPATH=$PYTHONPATH:`pwd`
-# from anywhere
-python3 -m slurm_queue_time_pred.wait_time_prediction.run_experiment 
+
+On Alliance/DRAC clusters, load a Python 3.11+ module, create a virtual environment on `$SCRATCH`, and install from the cluster wheelhouse (`pip install --no-index numpy pandas torch lightgbm scikit-learn scipy pytest`).
+
+### 2. Local Site Configuration (Private, Outside Repo)
+
+```bash
+mkdir -p ~/.config/slurm-queue-time-pred
+cp jobs/site.env.example ~/.config/slurm-queue-time-pred/site.env
+chmod 600 ~/.config/slurm-queue-time-pred/site.env
+# Edit site.env to set SLURMQP_CLUSTER, SLURMQP_ACCOUNT, SLURMQP_DATA_DIR, etc.
 ```
-Alternatively,
+
+### 3. Collect, Train, and Automate via Slurm
+
+```bash
+source ~/.config/slurm-queue-time-pred/site.env
+
+# Initial historical pull (incremental, paced) + replay + live capture
+sbatch --account="$SLURMQP_ACCOUNT" jobs/collect.sbatch
+
+# Build replay, enrich (if SLURMQP_THANOS_URL is set), run unit tests, train v2 models
+sbatch --account="$SLURMQP_ACCOUNT" jobs/train.sbatch
+
+# Continuous self-resubmitting loops (stop cleanly with `scancel -u "$USER" -n <job-name>`)
+sbatch --account="$SLURMQP_ACCOUNT" jobs/capture-hourly.sbatch
+sbatch --account="$SLURMQP_ACCOUNT" --begin=now+7days jobs/train-weekly.sbatch
 ```
-# from inside this repo
-python3 slurm_queue_time_pred/wait_time_prediction/run_experiment.py
+
+### 4. Predict Queue Wait Time
+
+```bash
+# From explicit resource flags
+python -m slurm_queue_time_pred.predict_mvp \
+    --cpus 8 --mem-gb 64 --gpus 4 --timelimit 1-00:00:00 --account def-example
+
+# From an existing #SBATCH script (fast mode skips sbatch --test-only)
+python -m slurm_queue_time_pred.predict_mvp --script myjob.sbatch --no-test-only
+
+# Privacy-mode fallback (Tier-A features only, no queue visibility required)
+python -m slurm_queue_time_pred.predict_mvp --script myjob.sbatch --privacy-mode
 ```
 
+Output is structured JSON containing calibrated quantiles (`wait_sec_p10`, `wait_sec_p50`, `wait_sec_p90`), threshold probabilities (`prob_le_15m`, `prob_le_2h`, `prob_le_24h`), optional Slurm `--test-only` estimate, and account `Scaled_LevelFS`.
 
-## Main results
+---
 
-<div align="justify">On average, our neural network model trained on data from the Cedar computing cluster makes predictions 
-approximately 1 594 times closer to the jobs' actual wait times than SLURM's estimator. More than 50% of our model's predictions
-fall in the interval [ 0.37 * target, 2.69 * target ]. By our experimental measurements, when using SLURM's estimator the equivalent interval is [ 0.0006 * target, 1596.61 * target ] which makes SLURM's estimator useless in practice.
-<br></br>
-The best predictors of a job's wait time on the cluster appear to be the amount of memory, GPUs and CPU cores already in use on the computing cluster by other users' jobs at submission.
-</div>
+## Original Research Documentation (Upstream Mila Project)
 
-## Documentation
+The original 2022–2023 Mila/DRAC study (Cedar & Graham clusters, PyTorch MLP vs Slurm estimator) is preserved intact:
 
- <font size="4"><a href="docs/0_Data.md">Data</a><br>
-<a href="docs/1_Methods.md">Methods</a><br>
-<a href="docs/2_Results.md">Results</a><br>
-<a href="docs/3_Train_on_past_data.md">Training on Past Data</a><br>
-<a href="docs/4_Feature_exploration.md">Feature Exploration</a><br>
-<a href="docs/5_Discussion.md">Discussion</a><br>
-</font>
+- [Data](docs/0_Data.md)
+- [Methods](docs/1_Methods.md)
+- [Results](docs/2_Results.md)
+- [Training on Past Data](docs/3_Train_on_past_data.md)
+- [Feature Exploration](docs/4_Feature_exploration.md)
+- [Discussion](docs/5_Discussion.md)
 
+Original experiment runner: `python3 -m slurm_queue_time_pred.wait_time_prediction.run_experiment`.
 
-## Contributors
+---
 
-<div align="justify">This project was carried out as part of the internship of Bianca Popa, software engineering student at the École de technologie supérieure, from August 29, 2022 to January 27, 2023 at Mila, under the guidance of Guillaume Alain, deep learning researcher. Bianca Popa mainly contributed with the implementation, model training and documentation while Guillaume Alain mainly contributed with his ideas and expertise.
-<br></br>
-The project was done in collaboration with Pier-Luc St-Onge from Calcul Québec and James Desjardins and Tyler Collins from SHARCNET, under the umbrella of the Digital Research Alliance of Canada (DRAC). 
-<br></br>
-Special thanks to these individuals for collecting and sharing the data on the use of the Cedar and Graham computing clusters, because the project could not have been carried out otherwise. Also, big thanks to Mila and the IDT team for the internship opportunity and for access to computational resources.
-</div>
+## Contributors & Citation
 
-## Citation
+### Upstream Authors (`mila-iqia/slurm-queue-time-pred`)
 
-```
+The original project was carried out as part of the internship of **Bianca Popa** (École de technologie supérieure, August 29, 2022 – January 27, 2023) at **Mila**, under the guidance of **Guillaume Alain**, in collaboration with **Pier-Luc St-Onge** (Calcul Québec), **James Desjardins**, and **Tyler Collins** (SHARCNET), under the Digital Research Alliance of Canada (DRAC).
+
+```bibtex
 @software{Popa_SLURM_queue_time_2023,
- author = {Popa, Bianca and Alain, Guillaume},
- month = {1},
- title = {{SLURM queue time prediction using neural networks}},
- version = {1.0.0},
- year = {2023}
+  author  = {Popa, Bianca and Alain, Guillaume},
+  month   = {1},
+  title   = {{SLURM queue time prediction using neural networks}},
+  version = {1.0.0},
+  year    = {2023}
 }
 ```
+
+### Fork Maintainers
+
+Modernization, live data collection, submission-time replay, LightGBM/CQR/classifier pipeline, and privacy-mode architecture maintained by the University of Alberta Research Computing Group (`ualberta-rcg`).

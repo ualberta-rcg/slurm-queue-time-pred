@@ -11,7 +11,7 @@ import hmac
 import os
 import secrets
 
-DEFAULT_SALT_PATH = os.path.expanduser("~/.config/slurm-queue-time-pred/vulcan.salt")
+DEFAULT_SALT_PATH = os.path.expanduser("~/.config/slurm-queue-time-pred/cluster.salt")
 
 
 def load_salt(path: str | None = None) -> bytes:
@@ -30,7 +30,7 @@ def load_salt(path: str | None = None) -> bytes:
 
 
 class Anonymizer:
-    """Deterministic pseudonymization: 'rahimk' -> 'u_1a2b3c4d5e6f'."""
+    """Deterministic pseudonymization: 'acct-example' -> 'a_1a2b3c4d5e6f'."""
 
     def __init__(self, salt: bytes | None = None):
         self.salt = salt if salt is not None else load_salt()

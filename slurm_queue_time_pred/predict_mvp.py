@@ -154,9 +154,11 @@ def predict_spec(
             f"--time={timelimit}",
         ]
         if gpus > 0:
-            spec_flags.append(f"--gres=gpu:l40s:{max(int(round(gpus / n_nodes)), 1)}")
+            spec_flags.append(f"--gpus-per-node=l40s:{max(int(round(gpus / n_nodes)), 1)}")
         elif shards > 0:
-            spec_flags.append(f"--gres=shard:l40s:{max(int(round(shards / n_nodes)), 1)}")
+            # Alliance Soft-MIG dot-notation: denominator must divide 4 shards/GPU (2 or 4; .1 rejected)
+            denom = 4 if shards <= 1.0 else 2
+            spec_flags.append(f"--gres=gpu:l40s.{denom}:1")
         if n_nodes > 1:
             spec_flags.append(f"--nodes={int(round(n_nodes))}")
         est_wait, routed = user_view.test_only_probe(spec_flags, timeout=test_only_timeout)
